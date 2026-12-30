@@ -19,8 +19,13 @@ void main() {
     float a = clamp(u_amount, 0.0, 1.0);
     vec4 outc = vec4(mix(prev.rgb, raw.rgb, a), mix(prev.a, raw.a, a));
     float outl = mix(prev_l, raw_l, a);
+#ifdef AP_MRT
+    ap_out_color = vec4(ap_pack_color_hi(outc.rgb), outc.a);
+    ap_out_luma = ap_pack_meta(outl, outc.rgb);
+#else
     if (u_pass < 0.5) gl_FragColor = vec4(ap_pack_color_hi(outc.rgb), outc.a);
     else gl_FragColor = ap_pack_meta(outl, outc.rgb);
+#endif
 }
 #else
 vec4 ap_transform(vec2 uv, vec4 data_color, float data_luma);
@@ -34,8 +39,13 @@ void main() {
     float a = clamp(u_amount, 0.0, 1.0);
     vec4 outc = vec4(mix(prev.rgb, tr.rgb, a), mix(prev.a, data.a, a));
     float outl = mix(prev_l, tr.a, a);
+#ifdef AP_MRT
+    ap_out_color = vec4(ap_pack_color_hi(outc.rgb), outc.a);
+    ap_out_luma = ap_pack_meta(outl, outc.rgb);
+#else
     if (u_pass < 0.5) gl_FragColor = vec4(ap_pack_color_hi(outc.rgb), outc.a);
     else gl_FragColor = ap_pack_meta(outl, outc.rgb);
+#endif
 }
 #endif
 #elif defined(AP_RAW_CONTRIBUTION)
@@ -51,8 +61,13 @@ void main() {
     vec4 outc;
     float outl;
     ap_contribution_raw(uv, prev, prev_l, data, data_l, outc, outl);
+#ifdef AP_MRT
+    ap_out_color = vec4(ap_pack_color_hi(outc.rgb), outc.a);
+    ap_out_luma = ap_pack_meta(outl, outc.rgb);
+#else
     if (u_pass < 0.5) gl_FragColor = vec4(ap_pack_color_hi(outc.rgb), outc.a);
     else gl_FragColor = ap_pack_meta(outl, outc.rgb);
+#endif
 }
 #else
 vec4 ap_contribution(vec2 uv, vec4 data_color, float data_luma);
@@ -67,7 +82,12 @@ void main() {
     vec3 blended = ap_blend_mode(prev.rgb, c.rgb, u_blend);
     vec4 outc = vec4(mix(prev.rgb, blended, k), max(prev.a, clamp(k, 0.0, 1.0)));
     float outl = max(prev_l, k);
+#ifdef AP_MRT
+    ap_out_color = vec4(ap_pack_color_hi(outc.rgb), outc.a);
+    ap_out_luma = ap_pack_meta(outl, outc.rgb);
+#else
     if (u_pass < 0.5) gl_FragColor = vec4(ap_pack_color_hi(outc.rgb), outc.a);
     else gl_FragColor = ap_pack_meta(outl, outc.rgb);
+#endif
 }
 #endif

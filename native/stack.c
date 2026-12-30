@@ -14,6 +14,35 @@
 
 static const char STACK_VERTEX[] =
     "attribute vec2 p;varying vec2 v_uv;void main(){v_uv=p;gl_Position=vec4(p*2.0-1.0,0,1);}";
+static const char STACK_VERTEX_ES3[] =
+    "#version 300 es\n"
+    "in vec2 p;out vec2 v_uv;void main(){v_uv=p;gl_Position=vec4(p*2.0-1.0,0,1);}";
+static const char STACK_ES3_MRT_PREFIX[] =
+    "#version 300 es\n"
+    "#define AP_MRT 1\n"
+    "#define varying in\n"
+    "#define texture2D texture\n"
+    "precision highp float;\n"
+    "layout(location = 0) out vec4 ap_out_color;\n"
+    "layout(location = 1) out vec4 ap_out_luma;\n";
+
+typedef void (*ap_glDrawBuffers_fn)(GLsizei n, const GLenum *bufs);
+static int g_es3_mrt = 0;
+static ap_glDrawBuffers_fn g_glDrawBuffers = NULL;
+
+#ifndef GL_COLOR_ATTACHMENT1
+#define GL_COLOR_ATTACHMENT1 0x8CE1
+#endif
+
+void stack_set_es3_mrt(int enabled, void *draw_buffers_fn) {
+    if (enabled && draw_buffers_fn) {
+        g_es3_mrt = 1;
+        g_glDrawBuffers = (ap_glDrawBuffers_fn)draw_buffers_fn;
+    } else {
+        g_es3_mrt = 0;
+        g_glDrawBuffers = NULL;
+    }
+}
 
 // ---- manifest -------------------------------------------------------------------------
 
@@ -930,8 +959,8 @@ void stack_restore_uniforms(void) {
     for (int i = 0; i < g_nmetas; i++) meta_restore(g_all_metas[i]);
 }
 
-static GLuint compile_fragment(const char *source, char *log, size_t logsz) {
-    const char *vertex = STACK_VERTEX;
+static GLuint compile_fragment(const char *source, int use_es3, char *log, size_t logsz) {
+    const char *vertex = use_es3 ? STACK_VERTEX_ES3 : STACK_VERTEX;
     GLuint p = glCreateProgram();
     GLuint vs = glCreateShader(GL_VERTEX_SHADER), fs = glCreateShader(GL_FRAGMENT_SHADER);
     glShaderSource(vs, 1, &vertex, NULL);
@@ -977,8 +1006,20 @@ static struct prog_meta *builtin_get(int idx) {
         g_builtins[idx].state = -1;
         return NULL;
     }
+    int use_mrt = g_es3_mrt && (idx == B_LAYER_SOURCE || idx == B_LAYER_COMPOSITE);
     char log[4096] = "";
-    GLuint prog = compile_fragment(text, log, sizeof log);
+    GLuint prog = 0;
+    if (use_mrt) {
+        size_t n = strlen(STACK_ES3_MRT_PREFIX) + strlen(text) + 1;
+        char *src = malloc(n);
+        if (src) {
+            snprintf(src, n, "%s%s", STACK_ES3_MRT_PREFIX, text);
+            prog = compile_fragment(src, 1, log, sizeof log);
+            free(src);
+        }
+    } else {
+        prog = compile_fragment(text, 0, log, sizeof log);
+    }
     free(text);
     if (!prog) {
         fprintf(stderr, "asciiscape-engine: stack shader error in %s:\n%s\n", files[idx], log);
@@ -1036,15 +1077,16 @@ static struct module_prog *module_prog_get(int def_index) {
         mp->state = -1;
         return NULL;
     }
+    const char *mrt_hdr = g_es3_mrt ? STACK_ES3_MRT_PREFIX : "";
     const char *prefix = def->kind == STACK_KIND_TRANSFORM
         ? "#define AP_TRANSFORM 1\n" : "#define AP_CONTRIBUTION 1\n";
-    size_t n = strlen(prefix) + strlen(g_common_text) + 2 + strlen(shader) + 2 + strlen(g_wrapper_text) + 1;
+    size_t n = strlen(mrt_hdr) + strlen(prefix) + strlen(g_common_text) + 2 + strlen(shader) + 2 + strlen(g_wrapper_text) + 1;
     char *src = malloc(n);
     if (!src) { free(shader); mp->state = -1; return NULL; }
-    snprintf(src, n, "%s%s\n%s\n%s", prefix, g_common_text, shader, g_wrapper_text);
+    snprintf(src, n, "%s%s%s\n%s\n%s", mrt_hdr, prefix, g_common_text, shader, g_wrapper_text);
     free(shader);
     char log[4096] = "";
-    GLuint prog = compile_fragment(src, log, sizeof log);
+    GLuint prog = compile_fragment(src, g_es3_mrt, log, sizeof log);
     free(src);
     if (!prog) {
         fprintf(stderr, "asciiscape-engine: stack module '%s' shader error:\n%s\n", def->id, log);
@@ -1090,7 +1132,7 @@ int stack_prepare(struct stack_spec *spec) {
 // ---- per-output buffers ---------------------------------------------------------------
 
 struct grid_buffer {
-    GLuint color_tex, luma_tex, color_fbo, luma_fbo;
+    GLuint color_tex, luma_tex, color_fbo, luma_fbo, mrt_fbo;
     int w, h;
 };
 
@@ -1115,14 +1157,34 @@ static int buffer_alloc(struct grid_buffer *b, int w, int h) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     }
+    if (g_es3_mrt && g_glDrawBuffers) {
+        static const GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1};
+        glGenFramebuffers(1, &b->mrt_fbo);
+        glBindFramebuffer(GL_FRAMEBUFFER, b->mrt_fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, b->color_tex, 0);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, b->luma_tex, 0);
+        g_glDrawBuffers(2, bufs);
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            return 0;
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        return 1;
+    }
     glGenFramebuffers(1, &b->color_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, b->color_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, b->color_tex, 0);
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return 0;
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        return 0;
+    }
     glGenFramebuffers(1, &b->luma_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, b->luma_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, b->luma_tex, 0);
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) return 0;
+    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        return 0;
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     return 1;
 }
@@ -1132,6 +1194,7 @@ static void buffer_free(struct grid_buffer *b) {
     if (b->luma_tex) glDeleteTextures(1, &b->luma_tex);
     if (b->color_fbo) glDeleteFramebuffers(1, &b->color_fbo);
     if (b->luma_fbo) glDeleteFramebuffers(1, &b->luma_fbo);
+    if (b->mrt_fbo) glDeleteFramebuffers(1, &b->mrt_fbo);
     memset(b, 0, sizeof *b);
 }
 
@@ -1259,13 +1322,19 @@ static int render_module(struct stack_layer_modules *chain, struct grid_buffer *
             else
                 glUniform1f(loc, mi->params[k][0]);
         }
-        glBindFramebuffer(GL_FRAMEBUFFER, out->color_fbo);
-        glViewport(0, 0, in->cols, in->rows);
-        if (mp->u_pass >= 0) glUniform1f(mp->u_pass, 0.0f);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        glBindFramebuffer(GL_FRAMEBUFFER, out->luma_fbo);
-        if (mp->u_pass >= 0) glUniform1f(mp->u_pass, 1.0f);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        if (g_es3_mrt && out->mrt_fbo) {
+            glBindFramebuffer(GL_FRAMEBUFFER, out->mrt_fbo);
+            glViewport(0, 0, in->cols, in->rows);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        } else {
+            glBindFramebuffer(GL_FRAMEBUFFER, out->color_fbo);
+            glViewport(0, 0, in->cols, in->rows);
+            if (mp->u_pass >= 0) glUniform1f(mp->u_pass, 0.0f);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glBindFramebuffer(GL_FRAMEBUFFER, out->luma_fbo);
+            if (mp->u_pass >= 0) glUniform1f(mp->u_pass, 1.0f);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
         running = out;
     }
     *out_ptr = running;
@@ -1282,11 +1351,16 @@ int stack_draw_cells(struct stack_state *st, const struct stack_frame_inputs *in
     if (!p_source || !p_comp || !p_final) return 0;
 
     // Canvas starts transparent black.
-    glBindFramebuffer(GL_FRAMEBUFFER, st->canvas[0].color_fbo);
     glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
-    glClear(GL_COLOR_BUFFER_BIT);
-    glBindFramebuffer(GL_FRAMEBUFFER, st->canvas[0].luma_fbo);
-    glClear(GL_COLOR_BUFFER_BIT);
+    if (g_es3_mrt && st->canvas[0].mrt_fbo) {
+        glBindFramebuffer(GL_FRAMEBUFFER, st->canvas[0].mrt_fbo);
+        glClear(GL_COLOR_BUFFER_BIT);
+    } else {
+        glBindFramebuffer(GL_FRAMEBUFFER, st->canvas[0].color_fbo);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glBindFramebuffer(GL_FRAMEBUFFER, st->canvas[0].luma_fbo);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
     int cv = 0;
 
     int nlayers = in->preset->nlayers;
@@ -1312,14 +1386,20 @@ int stack_draw_cells(struct stack_state *st, const struct stack_frame_inputs *in
         if ((loc = meta_loc(p_source, "u_layer_duotone_high")) >= 0) glUniform3fv(loc, 1, l->duotone_high);
         if ((loc = meta_loc(p_source, "u_layer_size")) >= 0) glUniform2f(loc, in->layer_size[li][0], in->layer_size[li][1]);
         if ((loc = meta_loc(p_source, "u_layer_inflate")) >= 0) glUniform1f(loc, l->inflate);
-        GLint upass = meta_loc(p_source, "u_pass");
-        glBindFramebuffer(GL_FRAMEBUFFER, src->color_fbo);
-        glViewport(0, 0, in->cols, in->rows);
-        if (upass >= 0) glUniform1f(upass, 0.0f);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        glBindFramebuffer(GL_FRAMEBUFFER, src->luma_fbo);
-        if (upass >= 0) glUniform1f(upass, 1.0f);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        if (g_es3_mrt && src->mrt_fbo) {
+            glBindFramebuffer(GL_FRAMEBUFFER, src->mrt_fbo);
+            glViewport(0, 0, in->cols, in->rows);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        } else {
+            GLint upass = meta_loc(p_source, "u_pass");
+            glBindFramebuffer(GL_FRAMEBUFFER, src->color_fbo);
+            glViewport(0, 0, in->cols, in->rows);
+            if (upass >= 0) glUniform1f(upass, 0.0f);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glBindFramebuffer(GL_FRAMEBUFFER, src->luma_fbo);
+            if (upass >= 0) glUniform1f(upass, 1.0f);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
 
         struct grid_buffer *layer_result = src;
         {
@@ -1344,14 +1424,20 @@ int stack_draw_cells(struct stack_state *st, const struct stack_frame_inputs *in
         bind_tex(p_comp, 3, "u_layer_luma", layer_result->luma_tex);
         if ((loc = meta_loc(p_comp, "u_blend")) >= 0) glUniform1f(loc, (float)l->blend);
         if ((loc = meta_loc(p_comp, "u_layer_opacity")) >= 0) glUniform1f(loc, l->opacity > 0.0f ? l->opacity : 0.0f);
-        GLint cp = meta_loc(p_comp, "u_pass");
-        glBindFramebuffer(GL_FRAMEBUFFER, next_canvas->color_fbo);
-        glViewport(0, 0, in->cols, in->rows);
-        if (cp >= 0) glUniform1f(cp, 0.0f);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        glBindFramebuffer(GL_FRAMEBUFFER, next_canvas->luma_fbo);
-        if (cp >= 0) glUniform1f(cp, 1.0f);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        if (g_es3_mrt && next_canvas->mrt_fbo) {
+            glBindFramebuffer(GL_FRAMEBUFFER, next_canvas->mrt_fbo);
+            glViewport(0, 0, in->cols, in->rows);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        } else {
+            GLint cp = meta_loc(p_comp, "u_pass");
+            glBindFramebuffer(GL_FRAMEBUFFER, next_canvas->color_fbo);
+            glViewport(0, 0, in->cols, in->rows);
+            if (cp >= 0) glUniform1f(cp, 0.0f);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            glBindFramebuffer(GL_FRAMEBUFFER, next_canvas->luma_fbo);
+            if (cp >= 0) glUniform1f(cp, 1.0f);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
         cv = 1 - cv;
     }
 

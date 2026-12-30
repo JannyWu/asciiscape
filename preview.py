@@ -16,11 +16,13 @@ MAX_FRAME_PIXELS = 2048 * 2048
 class PreviewManager:
     """Client of the running daemon's offscreen preview socket."""
 
-    def __init__(self, on_frame, bounds=None, on_state_change=None, socket_name=None):
+    def __init__(self, on_frame, bounds=None, on_state_change=None, socket_name=None,
+                 max_dimension=None):
         self.on_frame = on_frame
         self.bounds = bounds or {"min_x": 0, "min_y": 0, "max_x": 800, "max_y": 600}
         self.on_state_change = on_state_change
         self.socket_name = socket_name or (SOCKET_PREFIX + str(os.getuid()))
+        self.max_dimension = max_dimension
         self.sock = None
         self.watch_id = 0
         self.retry_id = 0
@@ -29,8 +31,15 @@ class PreviewManager:
         self.connected = False
         self.bypass = False   # hold-to-compare: plain composite preview request
         self.pending = False
-        self.read_buffer = bytearray()
-        self.expect_size = 8
+        # Preallocated recv_into buffers eliminate per-frame bytearray compaction
+        # and extra bytes() copies at 30 fps.
+        self._hdr_buf = bytearray(8)
+        self._hdr_mv = memoryview(self._hdr_buf)
+        self._hdr_off = 0
+        self._frame_buf = bytearray()
+        self._frame_mv = memoryview(self._frame_buf)
+        self._frame_len = 0
+        self._frame_off = 0
         self.frame_w = 0
         self.frame_h = 0
         self._stopped = False
@@ -149,8 +158,9 @@ class PreviewManager:
         self.sock = s
         self.connected = True
         self.pending = False
-        self.read_buffer.clear()
-        self.expect_size = 8
+        self._hdr_off = 0
+        self._frame_len = 0
+        self._frame_off = 0
         fd = s.fileno()
         self.watch_id = GLib.io_add_watch(
             fd, GLib.PRIORITY_DEFAULT,
@@ -173,8 +183,9 @@ class PreviewManager:
                 pass
             self.sock = None
         self.pending = False
-        self.read_buffer.clear()
-        self.expect_size = 8
+        self._hdr_off = 0
+        self._frame_len = 0
+        self._frame_off = 0
         self.connected = False
         if notify:
             self._notify_state(False)
@@ -190,13 +201,30 @@ class PreviewManager:
         b = self.bounds() if callable(self.bounds) else self.bounds
         return (int(b["min_x"]), int(b["min_y"]), int(b["max_x"]), int(b["max_y"]))
 
+    def _current_max_dimension(self):
+        md = self.max_dimension
+        if callable(md):
+            try:
+                val = int(md())
+            except Exception:
+                val = MAX_DIMENSION
+        elif md is not None:
+            try:
+                val = int(md)
+            except Exception:
+                val = MAX_DIMENSION
+        else:
+            val = MAX_DIMENSION
+        return max(64, min(MAX_DIMENSION, val))
+
     def _maybe_request(self):
         if not self.active or not self.connected or self.pending or self.sock is None:
             return
         try:
             min_x, min_y, max_x, max_y = self._current_bounds()
+            max_dim = self._current_max_dimension()
             flag = " 1" if self.bypass else ""
-            req = f"frame {min_x} {min_y} {max_x} {max_y} {MAX_DIMENSION}{flag}\n".encode()
+            req = f"frame {min_x} {min_y} {max_x} {max_y} {max_dim}{flag}\n".encode()
             sent = self.sock.send(req)
             if sent != len(req):
                 raise OSError("short preview request write")
@@ -216,30 +244,45 @@ class PreviewManager:
 
     # ---- frame reads ----------------------------------------------------------------
 
+    def _ensure_frame_buf(self, need):
+        if need > len(self._frame_buf):
+            self._frame_mv.release()
+            self._frame_buf = bytearray(need)
+            self._frame_mv = memoryview(self._frame_buf)
+
     def _on_io(self, fd, condition):
         if self.sock is None:
             return False
         try:
-            data = self.sock.recv(262144)
-            if not data:
-                self._disconnect()
-                return False
-            self.read_buffer.extend(data)
             while True:
-                if self.expect_size == 8:
-                    if len(self.read_buffer) >= 8:
-                        w, h = struct.unpack_from("<II", self.read_buffer, 0)
-                        if w == 0 or h == 0 or w * h > MAX_FRAME_PIXELS:
-                            raise ValueError(f"invalid preview frame size {w}x{h}")
-                        self.frame_w, self.frame_h = w, h
-                        self.expect_size = w * h * 4
-                        del self.read_buffer[:8]
-                    else:
+                if self._frame_len == 0:
+                    n = self.sock.recv_into(self._hdr_mv[self._hdr_off:])
+                    if n == 0:
+                        self._disconnect()
+                        return False
+                    self._hdr_off += n
+                    if self._hdr_off < 8:
                         break
-                if len(self.read_buffer) >= self.expect_size:
-                    frame_data = bytes(self.read_buffer[:self.expect_size])
-                    del self.read_buffer[:self.expect_size]
-                    self.expect_size = 8
+                    w, h = struct.unpack_from("<II", self._hdr_buf, 0)
+                    if w == 0 or h == 0 or w * h > MAX_FRAME_PIXELS:
+                        raise ValueError(f"invalid preview frame size {w}x{h}")
+                    self.frame_w, self.frame_h = w, h
+                    need = w * h * 4
+                    self._ensure_frame_buf(need)
+                    self._frame_len = need
+                    self._frame_off = 0
+                    self._hdr_off = 0
+                if self._frame_len > 0:
+                    n = self.sock.recv_into(self._frame_mv[self._frame_off:self._frame_len])
+                    if n == 0:
+                        self._disconnect()
+                        return False
+                    self._frame_off += n
+                    if self._frame_off < self._frame_len:
+                        break
+                    frame_len = self._frame_len
+                    self._frame_len = 0
+                    self._frame_off = 0
                     self.pending = False
                     if self.stall_id:
                         GLib.source_remove(self.stall_id)
@@ -247,12 +290,11 @@ class PreviewManager:
                     cb = self.on_frame
                     if cb:
                         try:
-                            cb(self.frame_w, self.frame_h, frame_data)
+                            cb(self.frame_w, self.frame_h, self._frame_mv[:frame_len])
                         except Exception as e:
                             print(f"Preview frame rejected: {e}", file=sys.stderr)
                     if self.active and self.connected and not self.pending:
                         self._maybe_request()
-                else:
                     break
         except (BlockingIOError, InterruptedError):
             pass

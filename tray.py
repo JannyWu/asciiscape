@@ -2,16 +2,20 @@
 """Persistent KDE/Freedesktop StatusNotifierItem system tray for AsciiScape.
 
 Uses pure GLib/Gio D-Bus (org.kde.StatusNotifierItem + com.canonical.dbusmenu)
-with zero extra dependencies beyond AsciiScape's existing PyGObject stack.
+and a pure-stdlib PNG decoder for pre-rendered tray icons (zero GdkPixbuf,
+zero librsvg, zero Pillow, zero polling timers).
 """
+import json
 import os
+import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
+import zlib
 
-import gi
-gi.require_version("GdkPixbuf", "2.0")
-from gi.repository import GdkPixbuf, Gio, GLib
+from gi.repository import Gio, GLib
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 INSTALL_DIR = "/usr/share/asciiscape"
@@ -29,10 +33,11 @@ LIB_PATH = _resource(os.path.join(SCRIPT_DIR, "wallpapers", "specs"),
                      os.path.join(INSTALL_DIR, "wallpapers", "specs"))
 SPEC_PATH = os.path.expanduser("~/.config/asciiscape/my_image.json")
 SERVICE_FILE = os.path.expanduser("~/.config/systemd/user/asciiscape.service")
-SVG_PATH = _resource(
-    os.path.join(SCRIPT_DIR, "asciiscape.svg"),
-    "/usr/share/icons/hicolor/scalable/apps/asciiscape.svg",
-)
+TRAY_ICON_PATHS = [
+    _resource(os.path.join(SCRIPT_DIR, "assets", f"tray-{sz}.png"),
+              os.path.join(INSTALL_DIR, "assets", f"tray-{sz}.png"))
+    for sz in (32, 64)
+]
 
 TRAY_BUS_NAME = "com.asciiscape.tray"
 SNI_OBJECT_PATH = "/StatusNotifierItem"
@@ -40,6 +45,10 @@ MENU_OBJECT_PATH = "/MenuBar"
 WATCHER_BUS_NAME = "org.kde.StatusNotifierWatcher"
 WATCHER_OBJECT_PATH = "/StatusNotifierWatcher"
 WATCHER_IFACE = "org.kde.StatusNotifierWatcher"
+SYSTEMD_BUS_NAME = "org.freedesktop.systemd1"
+SYSTEMD_OBJECT_PATH = "/org/freedesktop/systemd1"
+SYSTEMD_UNIT_PATH = "/org/freedesktop/systemd1/unit/asciiscape_2eservice"
+PREVIEW_SOCKET_NAME = f"asciiscape-preview-{os.getuid()}"
 
 SNI_INTROSPECTION_XML = """
 <node>
@@ -149,35 +158,99 @@ MENU_SEP_2 = 5
 MENU_QUIT_TRAY = 6
 
 
-def _render_icon_pixmaps(svg_path, sizes=(32, 64)):
-    """Render SVG to a list of (w, h, ARGB32-big-endian bytes) for SNI IconPixmap."""
+def _paeth(a, b, c):
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+
+def _decode_png_argb32(path):
+    """Pure-stdlib PNG (8-bit RGB/RGBA, non-interlaced) -> (w, h, ARGB32 bytes)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG file")
+    pos = 8
+    w = h = color_type = 0
+    idat = bytearray()
+    while pos + 8 <= len(data):
+        length, ctype = struct.unpack_from(">I4s", data, pos)
+        pos += 8
+        chunk = data[pos:pos + length]
+        pos += length + 4  # skip CRC
+        if ctype == b"IHDR":
+            w, h, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", chunk)
+            if bit_depth != 8 or color_type not in (2, 6) or comp != 0 or filt != 0 or interlace != 0:
+                raise ValueError(f"unsupported PNG format: depth={bit_depth} type={color_type}")
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    if w <= 0 or h <= 0:
+        raise ValueError("missing PNG IHDR")
+    bpp = 4 if color_type == 6 else 3
+    stride = w * bpp
+    raw = zlib.decompress(bytes(idat))
+    if len(raw) < h * (stride + 1):
+        raise ValueError("truncated PNG image data")
+    prev = bytearray(stride)
+    argb = bytearray(w * h * 4)
+    in_pos = 0
+    out_pos = 0
+    for _y in range(h):
+        ftype = raw[in_pos]
+        in_pos += 1
+        row = bytearray(raw[in_pos:in_pos + stride])
+        in_pos += stride
+        if ftype == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + _paeth(a, b, c)) & 0xFF
+        elif ftype != 0:
+            raise ValueError(f"unknown PNG filter {ftype}")
+        if bpp == 4:
+            for i in range(0, stride, 4):
+                argb[out_pos] = row[i + 3]
+                argb[out_pos + 1] = row[i]
+                argb[out_pos + 2] = row[i + 1]
+                argb[out_pos + 3] = row[i + 2]
+                out_pos += 4
+        else:
+            for i in range(0, stride, 3):
+                argb[out_pos] = 255
+                argb[out_pos + 1] = row[i]
+                argb[out_pos + 2] = row[i + 1]
+                argb[out_pos + 3] = row[i + 2]
+                out_pos += 4
+        prev = row
+    return (w, h, bytes(argb))
+
+
+def _load_icon_pixmaps(paths=TRAY_ICON_PATHS):
     pixmaps = []
-    if not svg_path or not os.path.exists(svg_path):
-        return pixmaps
-    for size in sizes:
+    for path in paths:
+        if not path or not os.path.exists(path):
+            continue
         try:
-            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(svg_path, size, size, True)
-            if not pb.get_has_alpha():
-                pb = pb.add_alpha(False, 0, 0, 0)
-            w = pb.get_width()
-            h = pb.get_height()
-            rowstride = pb.get_rowstride()
-            pixels = pb.get_pixels()
-            argb = bytearray(w * h * 4)
-            out_idx = 0
-            for y in range(h):
-                row_start = y * rowstride
-                for x in range(w):
-                    p = row_start + x * 4
-                    # GdkPixbuf is RGBA; SNI IconPixmap expects network byte order ARGB32.
-                    argb[out_idx] = pixels[p + 3]
-                    argb[out_idx + 1] = pixels[p]
-                    argb[out_idx + 2] = pixels[p + 1]
-                    argb[out_idx + 3] = pixels[p + 2]
-                    out_idx += 4
-            pixmaps.append((w, h, bytes(argb)))
+            pixmaps.append(_decode_png_argb32(path))
         except Exception as e:
-            print(f"tray: icon render ({size}px) failed: {e}", file=sys.stderr)
+            print(f"tray: icon load ({path}) failed: {e}", file=sys.stderr)
     return pixmaps
 
 
@@ -206,16 +279,11 @@ def _user_pids_matching(predicate):
         pid = int(entry)
         if pid == my_pid:
             continue
+        pdir = f"/proc/{pid}"
         try:
-            uid = None
-            with open(f"/proc/{pid}/status", "r", errors="replace") as f:
-                for line in f:
-                    if line.startswith("Uid:"):
-                        uid = int(line.split()[1])
-                        break
-            if uid != my_uid:
+            if os.stat(pdir).st_uid != my_uid:
                 continue
-            with open(f"/proc/{pid}/cmdline", "rb") as f:
+            with open(f"{pdir}/cmdline", "rb") as f:
                 raw = f.read()
             if not raw:
                 continue
@@ -243,13 +311,42 @@ def _is_gui_argv(argv):
     return False
 
 
-def _is_service_active():
-    r = _run_systemctl("is-active", "asciiscape.service", timeout=3)
-    return r is not None and r.returncode == 0 and r.stdout.strip() == "active"
+def _is_service_active_dbus(conn=None):
+    """Query asciiscape.service ActiveState directly over session D-Bus (zero forks)."""
+    try:
+        bus = conn or Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        res = bus.call_sync(
+            SYSTEMD_BUS_NAME,
+            SYSTEMD_OBJECT_PATH,
+            "org.freedesktop.systemd1.Manager",
+            "GetUnit",
+            GLib.Variant("(s)", ("asciiscape.service",)),
+            None,
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
+        )
+        unit_path = res.unpack()[0]
+        state_res = bus.call_sync(
+            SYSTEMD_BUS_NAME,
+            unit_path,
+            "org.freedesktop.DBus.Properties",
+            "Get",
+            GLib.Variant("(ss)", ("org.freedesktop.systemd1.Unit", "ActiveState")),
+            None,
+            Gio.DBusCallFlags.NONE,
+            1500,
+            None,
+        )
+        return state_res.unpack()[0] == "active"
+    except Exception:
+        return False
 
 
-def is_engine_running():
-    return _is_service_active() or bool(_user_pids_matching(_is_engine_argv))
+def is_engine_running(conn=None, check_proc=True):
+    if _is_service_active_dbus(conn):
+        return True
+    return bool(_user_pids_matching(_is_engine_argv)) if check_proc else False
 
 
 def _terminate_pids(pids):
@@ -260,13 +357,61 @@ def _terminate_pids(pids):
             pass
 
 
+def _spec_output_names():
+    try:
+        with open(SPEC_PATH, "r") as f:
+            spec = json.load(f)
+        layout = spec.get("layout", [])
+        if isinstance(layout, list):
+            return [m["name"] for m in layout if isinstance(m, dict) and isinstance(m.get("name"), str) and m["name"]]
+    except Exception:
+        pass
+    return []
+
+
+def _send_engine_pause(paused):
+    """Send pause/unpause to the running engine over the preview socket (best-effort)."""
+    if paused:
+        names = _spec_output_names()
+        if not names:
+            return False
+        cmd = ("pause " + " ".join(names) + "\n").encode("utf-8")
+    else:
+        cmd = b"pause\n"
+    s = None
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(1.0)
+        s.connect("\0" + PREVIEW_SOCKET_NAME)
+        if hasattr(socket, "SO_PEERCRED"):
+            cred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+            _pid, peer_uid, _gid = struct.unpack("iII", cred)
+            if peer_uid != os.getuid():
+                return False
+        s.sendall(cmd)
+        return True
+    except OSError:
+        return False
+    finally:
+        if s is not None:
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
 def launch_gui():
     if not os.path.exists(GUI_PATH):
         print(f"tray: gui.py not found at {GUI_PATH}", file=sys.stderr)
         return
+    systemd_run = shutil.which("systemd-run")
+    if systemd_run:
+        cmd = [systemd_run, "--user", "--scope", "--quiet", "--", sys.executable, GUI_PATH]
+    else:
+        cmd = [sys.executable, GUI_PATH]
     try:
         subprocess.Popen(
-            [sys.executable, GUI_PATH],
+            cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -314,11 +459,11 @@ class AsciiScapeTray:
         self.watch_id = 0
         self.sni_reg_id = 0
         self.menu_reg_id = 0
-        self.poll_id = 0
+        self._signal_subs = []
         self.acquired = False
         self.revision = 1
-        self.engine_running = is_engine_running()
-        self.icon_pixmaps = _render_icon_pixmaps(SVG_PATH, sizes=(32, 64))
+        self.engine_running = False
+        self.icon_pixmaps = _load_icon_pixmaps()
 
         self.sni_info = Gio.DBusNodeInfo.new_for_xml(SNI_INTROSPECTION_XML)
         self.menu_info = Gio.DBusNodeInfo.new_for_xml(DBUSMENU_INTROSPECTION_XML)
@@ -334,13 +479,13 @@ class AsciiScapeTray:
         )
 
     def stop(self):
-        if self.poll_id:
-            GLib.source_remove(self.poll_id)
-            self.poll_id = 0
         if self.watch_id:
             Gio.bus_unwatch_name(self.watch_id)
             self.watch_id = 0
         if self.conn is not None:
+            for sub_id in self._signal_subs:
+                self.conn.signal_unsubscribe(sub_id)
+            self._signal_subs.clear()
             if self.sni_reg_id:
                 self.conn.unregister_object(self.sni_reg_id)
                 self.sni_reg_id = 0
@@ -354,6 +499,7 @@ class AsciiScapeTray:
 
     def _on_bus_acquired(self, conn, name):
         self.conn = conn
+        self.engine_running = is_engine_running(conn, check_proc=True)
         self.sni_reg_id = conn.register_object(
             SNI_OBJECT_PATH,
             self.sni_info.interfaces[0],
@@ -378,8 +524,81 @@ class AsciiScapeTray:
             self._on_watcher_appeared,
             self._on_watcher_vanished,
         )
-        if not self.poll_id:
-            self.poll_id = GLib.timeout_add_seconds(5, self._poll_status)
+        self._subscribe_systemd_signals(conn)
+        self._subscribe_screensaver(conn)
+
+    def _subscribe_systemd_signals(self, conn):
+        try:
+            # Ensure systemd1 emits unit signals on the user session bus.
+            conn.call(
+                SYSTEMD_BUS_NAME,
+                SYSTEMD_OBJECT_PATH,
+                "org.freedesktop.systemd1.Manager",
+                "Subscribe",
+                None,
+                None,
+                Gio.DBusCallFlags.NONE,
+                2000,
+                None,
+                None,
+            )
+            self._signal_subs.append(conn.signal_subscribe(
+                SYSTEMD_BUS_NAME,
+                "org.freedesktop.DBus.Properties",
+                "PropertiesChanged",
+                SYSTEMD_UNIT_PATH,
+                "org.freedesktop.systemd1.Unit",
+                Gio.DBusSignalFlags.NONE,
+                self._on_unit_props_changed,
+            ))
+            self._signal_subs.append(conn.signal_subscribe(
+                SYSTEMD_BUS_NAME,
+                "org.freedesktop.systemd1.Manager",
+                "JobRemoved",
+                SYSTEMD_OBJECT_PATH,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_systemd_job_removed,
+            ))
+        except Exception:
+            pass
+
+    def _subscribe_screensaver(self, conn):
+        try:
+            self._signal_subs.append(conn.signal_subscribe(
+                None,
+                "org.freedesktop.ScreenSaver",
+                "ActiveChanged",
+                None,
+                None,
+                Gio.DBusSignalFlags.NONE,
+                self._on_screensaver_changed,
+            ))
+        except Exception:
+            pass
+
+    def _on_unit_props_changed(self, conn, sender, path, iface, signal_name, params):
+        try:
+            _ifname, changed, _inv = params.unpack()
+            if "ActiveState" in changed:
+                self._set_engine_running(changed["ActiveState"] == "active")
+        except Exception:
+            pass
+
+    def _on_systemd_job_removed(self, conn, sender, path, iface, signal_name, params):
+        try:
+            _jid, _jpath, unit, _result = params.unpack()
+            if unit == "asciiscape.service":
+                self._refresh_status(check_proc=False)
+        except Exception:
+            pass
+
+    def _on_screensaver_changed(self, conn, sender, path, iface, signal_name, params):
+        try:
+            locked = bool(params.unpack()[0])
+            _send_engine_pause(locked)
+        except Exception:
+            pass
 
     def _on_name_lost(self, conn, name):
         # Single-instance: another tray already owns com.asciiscape.tray or bus died.
@@ -415,8 +634,8 @@ class AsciiScapeTray:
 
     # ---- status updates -------------------------------------------------------------
 
-    def _refresh_status(self):
-        running = is_engine_running()
+    def _set_engine_running(self, running):
+        running = bool(running)
         if running != self.engine_running:
             self.engine_running = running
             self.revision += 1
@@ -430,9 +649,8 @@ class AsciiScapeTray:
             return True
         return False
 
-    def _poll_status(self):
-        self._refresh_status()
-        return True
+    def _refresh_status(self, check_proc=True):
+        return self._set_engine_running(is_engine_running(self.conn, check_proc=check_proc))
 
     def _emit_signal(self, path, iface, name, params):
         if self.conn is None:
@@ -534,11 +752,11 @@ class AsciiScapeTray:
         if item_id == MENU_OPEN_UI:
             launch_gui()
         elif item_id == MENU_TOGGLE_ENGINE:
-            if is_engine_running():
+            if is_engine_running(self.conn, check_proc=True):
                 stop_engine()
             else:
                 start_engine()
-            GLib.timeout_add(400, lambda: (self._refresh_status(), False)[1])
+            GLib.timeout_add(400, lambda: (self._refresh_status(check_proc=True), False)[1])
         elif item_id == MENU_KILL_ALL:
             kill_everything()
             self.stop()
@@ -581,7 +799,8 @@ class AsciiScapeTray:
                     self._handle_menu_click(item_id)
             invocation.return_value(GLib.Variant("(ai)", ([],)))
         elif method == "AboutToShow":
-            changed = self._refresh_status()
+            # Lazily check standalone /proc engine PIDs only when menu opens.
+            changed = self._refresh_status(check_proc=True)
             invocation.return_value(GLib.Variant("(b)", (changed,)))
         else:
             invocation.return_dbus_error(

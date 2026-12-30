@@ -63,6 +63,11 @@ void main() {
         out_cov = mix(pc.a, a, a);
         out_l = mix(cl, ll, a);
     }
+#ifdef AP_MRT
+    ap_out_color = vec4(ap_pack_color_hi(out_rgb), out_cov);
+    ap_out_luma = ap_pack_meta(out_l, out_rgb);
+#else
     if (u_pass < 0.5) gl_FragColor = vec4(ap_pack_color_hi(out_rgb), out_cov);
     else gl_FragColor = ap_pack_meta(out_l, out_rgb);
+#endif
 }

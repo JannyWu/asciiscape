@@ -157,6 +157,21 @@ void main() {
         }
     }
     vec3 cv = floor(clamp(rgb, 0.0, 1.0) * 8191.0 + 0.5);
+#ifdef AP_MRT
+    ap_out_color = vec4(floor(cv / 32.0) / 255.0, cov);
+    {
+        float lv = floor(clamp(lum, 0.0, 1.0) * 65535.0 + 0.5);
+        float lhi = floor(lv / 256.0);
+        float llo = lv - lhi * 256.0;
+        float r5 = cv.r - floor(cv.r / 32.0) * 32.0;
+        float g5 = cv.g - floor(cv.g / 32.0) * 32.0;
+        float b5 = cv.b - floor(cv.b / 32.0) * 32.0;
+        float code = r5 + g5 * 32.0 + b5 * 1024.0;
+        float cb = code - floor(code / 256.0) * 256.0;
+        float ca = floor(code / 256.0);
+        ap_out_luma = vec4(lhi / 255.0, llo / 255.0, cb / 255.0, ca / 255.0);
+    }
+#else
     if (u_pass < 0.5) {
         gl_FragColor = vec4(floor(cv / 32.0) / 255.0, cov);
     } else {
@@ -171,4 +186,5 @@ void main() {
         float ca = floor(code / 256.0);
         gl_FragColor = vec4(lhi / 255.0, llo / 255.0, cb / 255.0, ca / 255.0);
     }
+#endif
 }

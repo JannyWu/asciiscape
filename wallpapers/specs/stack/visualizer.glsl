@@ -249,9 +249,9 @@ void ap_transform_raw(vec2 uv, vec4 prev_color, float prev_luma,
     float base_bright_amt = clamp(u_p_base_brightness, 0.5, 1.5);
     // Spectrum Layout enum: 0 mirrored bass edges, 1 mirrored treble edges,
     // 2 linear bass left, 3 linear bass right.
-    float layout = floor(clamp(u_p_layout, 0.0, 3.0) + 0.5);
-    float mirror_on = 1.0 - step(1.5, layout);
-    float side_right = step(0.5, mod(layout, 2.0));
+    float layout_mode = floor(clamp(u_p_layout, 0.0, 3.0) + 0.5);
+    float mirror_on = 1.0 - step(1.5, layout_mode);
+    float side_right = step(0.5, mod(layout_mode, 2.0));
     if (streak_amt <= 0.0 && chroma_amt <= 0.0 && hue_amt <= 0.0 && depth_amt <= 0.0 &&
         abs(base_bright_amt - 1.0) <= 1e-5) return;
 

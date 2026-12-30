@@ -12,6 +12,7 @@ gi.require_version('Graphene', '1.0')
 gi.require_version('Gsk', '4.0')
 from gi.repository import Gtk, GLib, Pango, Gdk, GdkPixbuf, Gio, Graphene, Gsk, GObject
 import cairo
+from collections import OrderedDict
 import subprocess
 import sys
 import json
@@ -208,7 +209,10 @@ class CanvasWidget(Gtk.Widget):
         self._overlay_dirty = True
         self._overlay_size = (-1, -1)
         self._overlay_scale = 0.0
-        self._overlay_tex_cache = {}
+        self._overlay_tex_cache = OrderedDict()
+        self._overlay_tex_cache_max = 64
+        self._metrics_surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1)
+        self._metrics_cr = cairo.Context(self._metrics_surface)
 
         self.set_hexpand(True)
         self.set_vexpand(True)
@@ -304,14 +308,24 @@ class CanvasWidget(Gtk.Widget):
         return tex
 
     def _text_metrics(self, text, size):
-        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1)
-        cr = cairo.Context(surf)
-        cr.set_font_size(size)
-        return cr.text_extents(text)
+        self._metrics_cr.set_font_size(size)
+        return self._metrics_cr.text_extents(text)
+
+    def _cache_get(self, key):
+        val = self._overlay_tex_cache.get(key)
+        if val is not None:
+            self._overlay_tex_cache.move_to_end(key)
+        return val
+
+    def _cache_put(self, key, val):
+        self._overlay_tex_cache[key] = val
+        self._overlay_tex_cache.move_to_end(key)
+        while len(self._overlay_tex_cache) > self._overlay_tex_cache_max:
+            self._overlay_tex_cache.popitem(last=False)
 
     def _text_texture(self, text, size, color, scale, ext=None):
         key = ("t", text, size, color, round(scale, 4))
-        cached = self._overlay_tex_cache.get(key)
+        cached = self._cache_get(key)
         if cached is not None:
             return cached
         if ext is None:
@@ -332,7 +346,7 @@ class CanvasWidget(Gtk.Widget):
         tex = self._cairo_surface_texture(surf)
         val = (tex, ext.x_bearing - pad_log, ext.y_bearing - pad_log,
                pw / scale, ph / scale)
-        self._overlay_tex_cache[key] = val
+        self._cache_put(key, val)
         return val
 
     def _append_text(self, snap, text, x, y, size, color, scale, ext=None):
@@ -341,7 +355,7 @@ class CanvasWidget(Gtk.Widget):
 
     def _circle_texture(self, radius, color, scale):
         key = ("c", radius, color, round(scale, 4))
-        cached = self._overlay_tex_cache.get(key)
+        cached = self._cache_get(key)
         if cached is not None:
             return cached
         pad_dev = max(1, int(math.ceil(scale)))
@@ -357,7 +371,7 @@ class CanvasWidget(Gtk.Widget):
         cr.fill()
         tex = self._cairo_surface_texture(surf)
         val = (tex, -radius - pad_log, -radius - pad_log, pw / scale, ph / scale)
-        self._overlay_tex_cache[key] = val
+        self._cache_put(key, val)
         return val
 
     def _append_circle(self, snap, cx, cy, radius, color, scale):
@@ -365,6 +379,8 @@ class CanvasWidget(Gtk.Widget):
         snap.append_texture(tex, Graphene.Rect().init(cx + xoff, cy + yoff, w, h))
 
     def _rebuild_overlay(self, width, height, scale):
+        if self._overlay_scale and round(scale, 4) != round(self._overlay_scale, 4):
+            self._overlay_tex_cache.clear()
         self._overlay_size = (width, height)
         self._overlay_scale = scale
         self._overlay_dirty = False
@@ -546,7 +562,7 @@ class AsciiscapeApp(Gtk.Application):
         self._shader_timer_id = 0
         self.preview_manager = None
         self.win = None
-        self._preview_visibility_timer_id = 0
+        self._surface_state_connected = False
         self._preview_active = False
         self.widgets = {}
         self.engine_widgets = {}
@@ -565,7 +581,6 @@ class AsciiscapeApp(Gtk.Application):
         self.outer_paned = None
         self.upper_paned = None
         self._clamping_paneds = False
-        self._layout_timer_id = 0
         self._setup_sized = False
         self._outer_sized = False
         self._upper_sized = False
@@ -2220,16 +2235,11 @@ class AsciiscapeApp(Gtk.Application):
             self.auto_depth_controller.cancel_all()
         self._restore_gen_depth_btn()
         self.stop_engine()
-        if self._preview_visibility_timer_id:
-            GLib.source_remove(self._preview_visibility_timer_id)
-            self._preview_visibility_timer_id = 0
-        if self._layout_timer_id:
-            GLib.source_remove(self._layout_timer_id)
-            self._layout_timer_id = 0
         if self.preview_manager:
             self.preview_manager.set_bypass(False)
             self.preview_manager.stop()
         self._preview_active = False
+        self._surface_state_connected = False
         self.win = None
         return False
 
@@ -2520,33 +2530,60 @@ class AsciiscapeApp(Gtk.Application):
             "max_y": logic.min_y + logic.height,
         }
 
+    def _preview_max_dim(self):
+        canvas = getattr(self, "canvas", None)
+        if canvas is None:
+            return 800
+        try:
+            scale = canvas._render_scale()
+            dim = int(round(max(canvas.get_width(), canvas.get_height()) * scale))
+            if dim > 0:
+                return max(64, min(800, dim))
+        except Exception:
+            pass
+        return 800
+
     def _compute_preview_active(self):
         if self.win is None:
             return False
         if not self.win.get_visible() or not self.win.get_mapped():
             return False
+        tabs = getattr(self, "tabs", None)
+        if tabs is not None and tabs.get_visible_child_name() != "setup":
+            return False
+        try:
+            if not self.win.is_active():
+                return False
+        except Exception:
+            pass
         try:
             surface = self.win.get_surface()
             if surface is not None and hasattr(surface, "get_state"):
                 state = surface.get_state()
-                if state & Gdk.ToplevelState.MINIMIZED:
+                suspended = getattr(Gdk.ToplevelState, "SUSPENDED", 0)
+                if state & (Gdk.ToplevelState.MINIMIZED | suspended):
                     return False
         except Exception:
             pass
         return True
+
+    def _on_win_mapped(self, *args):
+        if self.win is not None and not self._surface_state_connected:
+            try:
+                surface = self.win.get_surface()
+                if surface is not None:
+                    surface.connect("notify::state", lambda *a: self._update_preview_active())
+                    self._surface_state_connected = True
+            except Exception:
+                pass
+        self._update_preview_active()
+        GLib.idle_add(self._clamp_paned_layout)
 
     def _update_preview_active(self):
         active = self._compute_preview_active()
         self._preview_active = active
         if self.preview_manager is not None:
             self.preview_manager.set_active(active)
-
-    def _poll_preview_visibility(self):
-        if self.win is None:
-            self._preview_visibility_timer_id = 0
-            return False
-        self._update_preview_active()
-        return True
 
     def on_preview_state(self, connected):
         if self.win is None or self.canvas is None:
@@ -2661,9 +2698,12 @@ class AsciiscapeApp(Gtk.Application):
         win.set_default_size(1280, 800)
         win.set_size_request(MIN_WIN_WIDTH, MIN_WIN_HEIGHT)
         win.connect("close-request", self._on_window_close)
-        win.connect("map", lambda *a: self._update_preview_active())
+        win.connect("map", self._on_win_mapped)
         win.connect("unmap", lambda *a: self._update_preview_active())
         win.connect("notify::visible", lambda *a: self._update_preview_active())
+        win.connect("notify::is-active", lambda *a: self._update_preview_active())
+        win.connect("notify::default-width", lambda *a: GLib.idle_add(self._clamp_paned_layout))
+        win.connect("notify::default-height", lambda *a: GLib.idle_add(self._clamp_paned_layout))
         self.win = win
 
         main_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
@@ -2701,6 +2741,7 @@ class AsciiscapeApp(Gtk.Application):
         main_box.append(Gtk.Separator())
 
         tabs = Gtk.Stack(); tabs.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        tabs.connect("notify::visible-child-name", lambda *a: self._update_preview_active())
         self.tabs = tabs
         switcher = Gtk.StackSwitcher(); switcher.set_stack(tabs)
         main_box.append(switcher); main_box.append(tabs)
@@ -2836,12 +2877,6 @@ class AsciiscapeApp(Gtk.Application):
         self._update_layer_order_buttons()
         win.present()
         GLib.idle_add(self._clamp_paned_layout)
-        if not self._layout_timer_id:
-            self._layout_timer_id = GLib.timeout_add(200, self._layout_tick)
-
-    def _layout_tick(self):
-        self._clamp_paned_layout()
-        return True
 
     def _clamp_paned_layout(self):
         """Keep the setup paned bounds valid as the window is resized or dragged."""
@@ -2930,11 +2965,10 @@ class AsciiscapeApp(Gtk.Application):
             self.stop_btn.set_sensitive(False)
         self.preview_manager = PreviewManager(
             self.on_preview_frame, bounds=self._preview_bounds,
-            on_state_change=self.on_preview_state)
+            on_state_change=self.on_preview_state,
+            max_dimension=self._preview_max_dim)
         self.preview_manager.start()
         self._update_preview_active()
-        if not self._preview_visibility_timer_id:
-            self._preview_visibility_timer_id = GLib.timeout_add(250, self._poll_preview_visibility)
         self._write_engine_json()
         self._flush_shader()
         self._check_stale_daemon()

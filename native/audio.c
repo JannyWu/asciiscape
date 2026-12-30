@@ -82,6 +82,8 @@ struct audio_ctx {
     int hist_pos, hist_count, hist_active, hist_version;
     float hist_accum;
     float re[AUDIO_FFT_SIZE], im[AUDIO_FFT_SIZE], mag[AUDIO_FFT_SIZE / 2 + 1];
+    float hop_dt, hop_atk, hop_rel, hop_srel, hop_pres_atk;
+    float hop_dyn_atk, hop_dyn_rel, hop_dyn_out;
     unsigned long long samples_total;
     int analyzing;
 
@@ -111,9 +113,16 @@ struct audio_ctx {
     int decay_active;
     double last_decay;
 
-    // Default-sink follow: optional pactl get-default-sink poll (same libpulse
-    // package as parec; no extra dependency). When the default sink changes,
-    // parec is restarted so @DEFAULT_MONITOR@ resolves to the new sink.
+    // Default-sink follow: event-driven `pactl subscribe` child triggers
+    // `pactl get-default-sink` only on server/sink events (no 2s fork loop;
+    // falls back to slow polling only if `pactl subscribe` is unavailable).
+    pid_t sub_pid;
+    int sub_fd;
+    char sub_buf[512];
+    int sub_len;
+    double next_sub_retry;
+    int sub_broken;
+    double last_sub_query;
     pid_t sink_pid;
     int sink_fd;
     char sink_out[128];
@@ -173,6 +182,14 @@ static void init_tables(void) {
             A.band_lo[i] = A.band_hi[i] = 0;
         }
     }
+    A.hop_dt = (float)AUDIO_HOP_SIZE / (float)AUDIO_SAMPLE_RATE;
+    A.hop_atk = 1.0f - expf(-A.hop_dt / ATTACK_TAU);
+    A.hop_rel = expf(-A.hop_dt / RELEASE_TAU);
+    A.hop_srel = expf(-A.hop_dt / SLOW_RELEASE_TAU);
+    A.hop_pres_atk = 1.0f - expf(-A.hop_dt / PRES_ATTACK_TAU);
+    A.hop_dyn_atk = 1.0f - expf(-A.hop_dt / DYN_ATTACK_TAU);
+    A.hop_dyn_rel = 1.0f - expf(-A.hop_dt / DYN_RELEASE_TAU);
+    A.hop_dyn_out = 1.0f - expf(-A.hop_dt / DYN_OUT_TAU);
 }
 
 void audio_init(void) {
@@ -183,8 +200,27 @@ void audio_init(void) {
     A.fd = -1;
     A.err_fd = -1;
     A.sink_fd = -1;
+    A.sub_fd = -1;
     A.next_respawn = 0;
     A.init = 1;
+}
+
+static void stop_sub_child(void) {
+    if (A.sub_fd >= 0) { close(A.sub_fd); A.sub_fd = -1; }
+    if (A.sub_pid > 0) {
+        int st = 0;
+        kill(A.sub_pid, SIGTERM);
+        int reaped = 0;
+        for (int i = 0; i < 20; i++) {
+            if (waitpid(A.sub_pid, &st, WNOHANG) == A.sub_pid) { reaped = 1; break; }
+            struct timespec ts = {0, 5 * 1000 * 1000};
+            nanosleep(&ts, NULL);
+        }
+        if (!reaped) { kill(A.sub_pid, SIGKILL); waitpid(A.sub_pid, &st, 0); }
+        A.sub_pid = 0;
+    }
+    A.sub_len = 0;
+    A.sub_buf[0] = 0;
 }
 
 static void stop_sink_child(void) {
@@ -206,6 +242,7 @@ static void stop_sink_child(void) {
 }
 
 static void stop_child_now(void) {
+    stop_sub_child();
     stop_sink_child();
     if (A.pid > 0) {
         kill(A.pid, SIGTERM);
@@ -386,7 +423,7 @@ static void update_dynamics(float dt) {
         if (A.dyn_silent >= DYN_SILENCE_SECONDS) {
             reset_dynamics_window();
             if (dt <= 0.0f) return;
-            float ko = 1.0f - expf(-dt / DYN_OUT_TAU);
+            float ko = fabsf(dt - A.hop_dt) < 1e-6f ? A.hop_dyn_out : 1.0f - expf(-dt / DYN_OUT_TAU);
             A.dynamics += (0.5f - A.dynamics) * ko;
             A.dynamics = clamp01(A.dynamics);
             return;
@@ -395,8 +432,13 @@ static void update_dynamics(float dt) {
         A.dyn_silent = 0.0f;
     }
     if (dt <= 0.0f) return;
-    float tau = target > A.dyn_env ? DYN_ATTACK_TAU : DYN_RELEASE_TAU;
-    float k = 1.0f - expf(-dt / tau);
+    int is_hop = fabsf(dt - A.hop_dt) < 1e-6f;
+    float k;
+    if (is_hop) k = target > A.dyn_env ? A.hop_dyn_atk : A.hop_dyn_rel;
+    else {
+        float tau = target > A.dyn_env ? DYN_ATTACK_TAU : DYN_RELEASE_TAU;
+        k = 1.0f - expf(-dt / tau);
+    }
     A.dyn_env += (target - A.dyn_env) * k;
     A.dyn_warmup += dt;
     A.dyn_clock += dt;
@@ -420,7 +462,7 @@ static void update_dynamics(float dt) {
     float span = hi - lo;
     float denom = span > DYN_MIN_SPAN ? span : DYN_MIN_SPAN;
     float raw = clamp01(0.5f + (A.dyn_env - 0.5f * (lo + hi)) / denom);
-    float ko = 1.0f - expf(-dt / DYN_OUT_TAU);
+    float ko = is_hop ? A.hop_dyn_out : 1.0f - expf(-dt / DYN_OUT_TAU);
     A.dynamics += (raw - A.dynamics) * ko;
     A.dynamics = clamp01(A.dynamics);
 }
@@ -465,7 +507,8 @@ static void update_scalars(float dt) {
         }
         if (dt > 0.0f) {
             if (ptgt >= A.presence) {
-                A.presence += (ptgt - A.presence) * (1.0f - expf(-dt / PRES_ATTACK_TAU));
+                float pk = fabsf(dt - A.hop_dt) < 1e-6f ? A.hop_pres_atk : (1.0f - expf(-dt / PRES_ATTACK_TAU));
+                A.presence += (ptgt - A.presence) * pk;
             } else {
                 float sq = sqrtf(A.presence) - dt / PRES_RELEASE_TIME;
                 A.presence = sq > 0.0f ? sq * sq : 0.0f;
@@ -559,8 +602,9 @@ static void update_scalars(float dt) {
     float occ = (float)occ_count / (float)AUDIO_BANDS;
     fullness_t = clamp01(0.60f * occ + 0.40f * A.level);
     if (dt > 0) {
-        float atk6 = 1.0f - expf(-dt / ATTACK_TAU);
-        float rel6 = expf(-dt / RELEASE_TAU);
+        int is_hop = fabsf(dt - A.hop_dt) < 1e-6f;
+        float atk6 = is_hop ? A.hop_atk : (1.0f - expf(-dt / ATTACK_TAU));
+        float rel6 = is_hop ? A.hop_rel : expf(-dt / RELEASE_TAU);
         #define V6_FOLLOW(cur, tgt) do { \
             float _c = (cur), _t = (tgt); \
             if (_t > _c) _c += (_t - _c) * atk6; \
@@ -580,8 +624,9 @@ static void update_scalars(float dt) {
     update_dynamics(dt);
     if (dt > 0) {
         // Fast attack kept; slow-release copies for the visualizer trail.
-        float satk = 1.0f - expf(-dt / ATTACK_TAU);
-        float srel = expf(-dt / SLOW_RELEASE_TAU);
+        int is_hop = fabsf(dt - A.hop_dt) < 1e-6f;
+        float satk = is_hop ? A.hop_atk : (1.0f - expf(-dt / ATTACK_TAU));
+        float srel = is_hop ? A.hop_srel : expf(-dt / SLOW_RELEASE_TAU);
         for (int i = 0; i < AUDIO_BANDS; i++)
             A.bands_slow[i] = slow_follow(A.bands_slow[i], A.bands[i], satk, srel);
         A.level_slow = slow_follow(A.level_slow, A.level, satk, srel);
@@ -594,8 +639,9 @@ static void update_scalars(float dt) {
 static void smooth_step(float dt) {
     if (dt <= 0) return;
     if (dt > 0.25f) dt = 0.25f;
-    float atk = 1.0f - expf(-dt / ATTACK_TAU);
-    float rel = expf(-dt / RELEASE_TAU);
+    int is_hop = fabsf(dt - A.hop_dt) < 1e-6f;
+    float atk = is_hop ? A.hop_atk : (1.0f - expf(-dt / ATTACK_TAU));
+    float rel = is_hop ? A.hop_rel : expf(-dt / RELEASE_TAU);
     for (int i = 0; i < AUDIO_BANDS; i++) {
         float cur = A.bands[i], tgt = A.target[i];
         if (tgt > cur) cur += (tgt - cur) * atk;
@@ -966,6 +1012,7 @@ static void capture_end_ex(double now, const char *reason, int have_status, int 
     A.decay_active = 1;
     A.last_decay = now;
     A.next_respawn = now + RESPAWN_SECONDS;
+    stop_sub_child();
     stop_sink_child();
     A.next_sink_check = now + 2.0;
     char eline[256];
@@ -1110,6 +1157,84 @@ static void poll_sink_query(double now) {
     }
 }
 
+static void spawn_sink_subscribe(double now) {
+    if (A.sub_pid > 0 || A.sub_broken || A.test_file[0]) return;
+    if (strcmp(A.device, "@DEFAULT_MONITOR@") != 0) return;
+    int p[2];
+    if (pipe2(p, O_CLOEXEC) != 0) { A.sub_broken = 1; return; }
+    pid_t pid = fork();
+    if (pid < 0) { close(p[0]); close(p[1]); A.sub_broken = 1; return; }
+    if (pid == 0) {
+        prctl(PR_SET_PDEATHSIG, SIGTERM);
+        int dn = open("/dev/null", O_RDONLY);
+        if (dn >= 0) { dup2(dn, STDIN_FILENO); if (dn > 2) close(dn); }
+        int de = open("/dev/null", O_WRONLY);
+        if (de >= 0) { dup2(de, STDERR_FILENO); if (de > 2) close(de); }
+        dup2(p[1], STDOUT_FILENO);
+        if (p[1] > 2) close(p[1]);
+        close(p[0]);
+        char *const argv[] = {(char *)"pactl", (char *)"subscribe", NULL};
+        execvp("pactl", argv);
+        _exit(127);
+    }
+    close(p[1]);
+    int fl = fcntl(p[0], F_GETFL, 0);
+    if (fl >= 0) fcntl(p[0], F_SETFL, fl | O_NONBLOCK);
+    A.sub_pid = pid;
+    A.sub_fd = p[0];
+    A.sub_len = 0;
+    A.sub_buf[0] = 0;
+    A.next_sub_retry = now + 5.0;
+}
+
+static void poll_sink_subscribe(double now) {
+    if (A.sub_pid <= 0) return;
+    int trigger = 0;
+    if (A.sub_fd >= 0) {
+        char tmp[256];
+        for (;;) {
+            ssize_t n = read(A.sub_fd, tmp, sizeof tmp);
+            if (n > 0) {
+                for (ssize_t i = 0; i < n; i++) {
+                    char ch = tmp[i];
+                    if (ch == '\n' || ch == '\r') {
+                        A.sub_buf[A.sub_len] = 0;
+                        if (A.sub_len > 0 &&
+                            (strstr(A.sub_buf, "on server") || strstr(A.sub_buf, "on sink"))) {
+                            trigger = 1;
+                        }
+                        A.sub_len = 0;
+                    } else if (A.sub_len < (int)sizeof A.sub_buf - 1) {
+                        A.sub_buf[A.sub_len++] = ch;
+                    }
+                }
+                continue;
+            }
+            if (n == 0) { close(A.sub_fd); A.sub_fd = -1; break; }
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            close(A.sub_fd); A.sub_fd = -1; break;
+        }
+    }
+    int status = 0;
+    pid_t r = waitpid(A.sub_pid, &status, WNOHANG);
+    if (r == A.sub_pid) {
+        if (A.sub_fd >= 0) { close(A.sub_fd); A.sub_fd = -1; }
+        A.sub_pid = 0;
+        A.sub_len = 0;
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+            A.sub_broken = 1;
+            A.sink_broken = 1;
+        } else {
+            A.next_sub_retry = now + 5.0;
+        }
+    }
+    if (trigger && A.sink_pid == 0 && !A.sink_broken && now - A.last_sub_query >= 0.25) {
+        A.last_sub_query = now;
+        spawn_sink_query(now);
+    }
+}
+
 void audio_set_required(int required, const char *device) {
     audio_init();
     required = required ? 1 : 0;
@@ -1148,6 +1273,9 @@ void audio_set_required(int required, const char *device) {
         A.last_sink[0] = 0;
         A.next_sink_check = now;
         A.sink_broken = 0;
+        A.sub_broken = 0;
+        A.next_sub_retry = now;
+        A.last_sub_query = 0;
         return;
     }
     if (dev_changed) {
@@ -1205,6 +1333,7 @@ void audio_tick(double now) {
         if (!A.test_active && !A.source_active && now >= A.next_respawn) start_test_source(now);
         if (A.test_active) { feed_test_source(now); return; }
     }
+    poll_sink_subscribe(now);
     poll_sink_query(now);
     if (A.pid > 0) {
         int st = 0;
@@ -1220,9 +1349,20 @@ void audio_tick(double now) {
     if (!A.source_active && A.pid <= 0 && now >= A.next_respawn) {
         spawn_parec(now);
     }
-    if (A.source_active && A.pid > 0 && !A.test_file[0] && !A.sink_broken &&
-        A.sink_pid == 0 && now >= A.next_sink_check && strcmp(A.device, "@DEFAULT_MONITOR@") == 0) {
-        spawn_sink_query(now);
+    if (A.source_active && A.pid > 0 && !A.test_file[0] &&
+        strcmp(A.device, "@DEFAULT_MONITOR@") == 0) {
+        if (!A.sub_broken && A.sub_pid == 0 && now >= A.next_sub_retry) {
+            spawn_sink_subscribe(now);
+        }
+        if (!A.sink_broken && A.sink_pid == 0) {
+            if (!A.last_sink[0] && now >= A.next_sink_check) {
+                spawn_sink_query(now);
+            } else if (A.sub_pid == 0 && now >= A.next_sink_check) {
+                // Fallback slow poll only when `pactl subscribe` is not running.
+                spawn_sink_query(now);
+                A.next_sink_check = now + 10.0;
+            }
+        }
     }
     if (A.decay_active && !A.source_active) {
         double dt = now - A.last_decay;
@@ -1280,8 +1420,13 @@ int audio_poll_timeout(double now) {
         next = stale;
     } else if (!A.source_active) next = fmax(0.0, A.next_respawn - now) + 0.001;
     if (A.source_active && A.pid > 0 && !A.test_file[0] && !A.sink_broken) {
-        double due = A.sink_pid > 0 ? 0.05 : fmax(0.0, A.next_sink_check - now) + 0.001;
-        if (next < 0 || due < next) next = due;
+        if (A.sink_pid > 0) {
+            double due = 0.05;
+            if (next < 0 || due < next) next = due;
+        } else if (A.sub_pid == 0 || !A.last_sink[0]) {
+            double due = fmax(0.0, A.next_sink_check - now) + 0.001;
+            if (next < 0 || due < next) next = due;
+        }
     }
     if (A.decay_active) {
         if (next < 0 || next > 0.020) next = 0.020;

@@ -190,6 +190,20 @@ static int globals_ready;
 static EGLDisplay egl_display;
 static EGLConfig egl_config;
 static EGLContext egl_context;
+static int g_es3_context = 0;
+static int g_has_es3_mrt = 0;
+
+static EGLContext create_gles_context(EGLDisplay dpy, EGLConfig cfg) {
+    static const EGLint es3_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    static const EGLint es2_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+    EGLContext ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, es3_attribs);
+    if (ctx) {
+        g_es3_context = 1;
+        return ctx;
+    }
+    g_es3_context = 0;
+    return eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, es2_attribs);
+}
 
 // Runtime counters / logging state (exposed over the stats socket and --info).
 static struct {
@@ -199,8 +213,21 @@ static struct {
 static int g_logs_enabled = 1;
 static int stats_listen_fd = -1;
 static void output_set_swap_interval(struct output *o, int interval);
-static GLuint cell_prog, glyph_prog, lut_tex, quad;
+static GLuint cell_prog, glyph_prog, glyph_simple_prog, lut_tex, quad;
 static GLuint g_empty_depth = 0;   // 1x1 zero, bound to unused per-layer depth units
+
+// Shared layer & depth texture cache across all outputs and preview.o (same EGLContext).
+static struct {
+    GLuint color_tex[4];
+    char color_src[4][1024];
+    long color_stamp[4];
+    int color_cap[4];
+    float size[4][2];
+    GLuint depth_tex[4];
+    char depth_src[4][1024];
+    long depth_stamp[4];
+    int depth_cap[4];
+} g_layers;
 static struct {
     GLint u_layers_rect, u_layers_transform, u_layers_rotation, u_layers_blend, u_layers_size;
     GLint u_layers_color, u_layers_color_fx, u_layers_duotone_shadow, u_layers_duotone_high;
@@ -212,7 +239,7 @@ static struct {
 } U;
 static struct {
     GLint grid, cell, atlasSize, tile, pad, time;
-} GU;
+} GU, GSU;
 static float background[3];
 static const char *spec_path, *lib_dir = ".";
 static const char *image_path = NULL;
@@ -497,22 +524,40 @@ static uint8_t hex(const char *s) { char b[3] = {s[0], s[1], 0}; return strtol(b
 // Make `p` the preset being drawn: compile its cell program. Keeps the current one if it fails.
 static char *compiled_cell_glsl = NULL;   // the exact fragment source cell_prog was built from
 
+static int preset_uses_simple_glyphs(const struct preset *p) {
+    if (!p || !glyph_simple_prog || p->shape >= 0.5f) return 0;
+    for (int i = 0; i < 20; i++) if (p->fx[i] != 0.0f) return 0;
+    return 1;
+}
+
+static void apply_glyph_preset_uniforms(const struct preset *p) {
+    if (!p || !glyph_prog) return;
+    float n = (float)glyph_count(p);
+    glUseProgram(glyph_prog);
+    glUniform3fv(glGetUniformLocation(glyph_prog, "bg"), 1, background);
+    glUniform1f(glGetUniformLocation(glyph_prog, "fill"), p->fill);
+    glUniform1f(glGetUniformLocation(glyph_prog, "glyphs"), n);
+    glUniform1f(glGetUniformLocation(glyph_prog, "shape"), p->shape);
+    glUniform4fv(glGetUniformLocation(glyph_prog, "fxA"), 1, p->fx);
+    glUniform4fv(glGetUniformLocation(glyph_prog, "fxB"), 1, p->fx + 4);
+    glUniform4fv(glGetUniformLocation(glyph_prog, "fxC"), 1, p->fx + 8);
+    glUniform4fv(glGetUniformLocation(glyph_prog, "fxD"), 1, p->fx + 12);
+    glUniform4fv(glGetUniformLocation(glyph_prog, "fxE"), 1, p->fx + 16);
+    if (glyph_simple_prog) {
+        glUseProgram(glyph_simple_prog);
+        glUniform3fv(glGetUniformLocation(glyph_simple_prog, "bg"), 1, background);
+        glUniform1f(glGetUniformLocation(glyph_simple_prog, "fill"), p->fill);
+        glUniform1f(glGetUniformLocation(glyph_simple_prog, "glyphs"), n);
+    }
+}
+
 static int use_preset(const struct preset *p) {
     if (p->stack) {
         if (!stack_prepare(p->stack)) return 0;
         P = p;
         if (spec_path) spec_use(p);
         for (int i = 0; i < 3; i++) background[i] = hex(p->background + 1 + i * 2) / 255.f;
-        glUseProgram(glyph_prog);
-        glUniform3fv(glGetUniformLocation(glyph_prog, "bg"), 1, background);
-        glUniform1f(glGetUniformLocation(glyph_prog, "fill"), p->fill);
-        glUniform1f(glGetUniformLocation(glyph_prog, "glyphs"), glyph_count(p));
-        glUniform1f(glGetUniformLocation(glyph_prog, "shape"), p->shape);
-        glUniform4fv(glGetUniformLocation(glyph_prog, "fxA"), 1, p->fx);
-        glUniform4fv(glGetUniformLocation(glyph_prog, "fxB"), 1, p->fx + 4);
-        glUniform4fv(glGetUniformLocation(glyph_prog, "fxC"), 1, p->fx + 8);
-        glUniform4fv(glGetUniformLocation(glyph_prog, "fxD"), 1, p->fx + 12);
-        glUniform4fv(glGetUniformLocation(glyph_prog, "fxE"), 1, p->fx + 16);
+        apply_glyph_preset_uniforms(p);
         if (p->lut) {
             glActiveTexture(GL_TEXTURE3);
             if (!lut_tex) lut_tex = texture(GL_NEAREST);
@@ -540,16 +585,7 @@ static int use_preset(const struct preset *p) {
     P = p;
     if (spec_path) spec_use(p);
     for (int i = 0; i < 3; i++) background[i] = hex(P->background + 1 + i * 2) / 255.f;
-    glUseProgram(glyph_prog);
-    glUniform3fv(glGetUniformLocation(glyph_prog, "bg"), 1, background);
-    glUniform1f(glGetUniformLocation(glyph_prog, "fill"), P->fill);
-    glUniform1f(glGetUniformLocation(glyph_prog, "glyphs"), glyph_count(P));
-    glUniform1f(glGetUniformLocation(glyph_prog, "shape"), P->shape);
-    glUniform4fv(glGetUniformLocation(glyph_prog, "fxA"), 1, P->fx);
-    glUniform4fv(glGetUniformLocation(glyph_prog, "fxB"), 1, P->fx + 4);
-    glUniform4fv(glGetUniformLocation(glyph_prog, "fxC"), 1, P->fx + 8);
-    glUniform4fv(glGetUniformLocation(glyph_prog, "fxD"), 1, P->fx + 12);
-    glUniform4fv(glGetUniformLocation(glyph_prog, "fxE"), 1, P->fx + 16);
+    apply_glyph_preset_uniforms(P);
     glUseProgram(cell_prog);
     uniform_cache_count = 0;
     U.u_layers_rect = glGetUniformLocation(cell_prog, "u_layers_rect");
@@ -611,8 +647,21 @@ static int use_preset(const struct preset *p) {
 
 // First time a surface is current: what every monitor shares.
 static void init_gl(void) {
+    g_has_es3_mrt = 0;
+    if (g_es3_context) {
+        GLint max_ca = 0, max_db = 0;
+        glGetIntegerv(0x8CDF /* GL_MAX_COLOR_ATTACHMENTS */, &max_ca);
+        glGetIntegerv(0x8824 /* GL_MAX_DRAW_BUFFERS */, &max_db);
+        void *fn = (void *)eglGetProcAddress("glDrawBuffers");
+        if (max_ca >= 2 && max_db >= 2 && fn) {
+            g_has_es3_mrt = 1;
+            stack_set_es3_mrt(1, fn);
+        }
+    }
     const char *glyph_parts[] = {GLYPHS};
     glyph_prog = program(glyph_parts, 1);
+    const char *glyph_simple_parts[] = {GLYPHS_SIMPLE};
+    glyph_simple_prog = program(glyph_simple_parts, 1);
     static const float corners[] = {0, 0, 1, 0, 0, 1, 1, 1};
     glGenBuffers(1, &quad);
     glBindBuffer(GL_ARRAY_BUFFER, quad);
@@ -629,6 +678,17 @@ static void init_gl(void) {
     GU.tile = glGetUniformLocation(glyph_prog, "tile");
     GU.pad = glGetUniformLocation(glyph_prog, "pad");
     GU.time = glGetUniformLocation(glyph_prog, "time");
+    if (glyph_simple_prog) {
+        glUseProgram(glyph_simple_prog);
+        glUniform1i(glGetUniformLocation(glyph_simple_prog, "cells"), 0);
+        glUniform1i(glGetUniformLocation(glyph_simple_prog, "atlas"), 1);
+        GSU.grid = glGetUniformLocation(glyph_simple_prog, "grid");
+        GSU.cell = glGetUniformLocation(glyph_simple_prog, "cell");
+        GSU.atlasSize = glGetUniformLocation(glyph_simple_prog, "atlasSize");
+        GSU.tile = glGetUniformLocation(glyph_simple_prog, "tile");
+        GSU.pad = glGetUniformLocation(glyph_simple_prog, "pad");
+        GSU.time = -1;
+    }
     {
         static const uint8_t zero = 0;
         glActiveTexture(GL_TEXTURE0);
@@ -718,10 +778,19 @@ static unsigned char *fit_texture(const unsigned char *src, int w, int h, int ch
     return dst;
 }
 
-// Largest texture this output can actually show: its own pixel buffer, hard-capped at 4K.
-static int texture_cap(const struct output *o) {
-    int cap = (int)fmax(o->buf_w, o->buf_h);
-    return cap > 4096 ? 4096 : cap;
+// Largest texture needed for the shared layer cache: 2048 px for live ASCII rendering
+// (still ~8x oversampled vs the cell grid), 4096 px for --snapshot and --export-base.
+static int texture_cap(void) {
+    return (snapshot || export_base) ? 4096 : 2048;
+}
+
+static void sync_shared_layers(struct output *o) {
+    for (int i = 0; i < 4; i++) {
+        o->layer_tex[i] = g_layers.color_tex[i];
+        o->layer_depth_tex[i] = g_layers.depth_tex[i];
+        o->layer_size[i][0] = g_layers.size[i][0];
+        o->layer_size[i][1] = g_layers.size[i][1];
+    }
 }
 
 // (Re)size an output's buffers, grid and atlas: after configure, a scale change or a quality change.
@@ -861,86 +930,105 @@ static void setup(struct output *o) {
         }
     }
 
-    // Load up to 4 layers
+    // Load/reuse shared layer textures (up to 4) across all outputs and preview.o.
+    int desired_cap = texture_cap();
     for (int i = P->nlayers; i < 4; i++) {
-        if (o->layer_tex[i]) {
-            glDeleteTextures(1, &o->layer_tex[i]);
-            o->layer_tex[i] = 0;
+        if (g_layers.color_tex[i]) {
+            glDeleteTextures(1, &g_layers.color_tex[i]);
+            g_layers.color_tex[i] = 0;
         }
+        g_layers.color_src[i][0] = 0;
+        g_layers.color_stamp[i] = 0;
+        g_layers.color_cap[i] = 0;
+        g_layers.size[i][0] = g_layers.size[i][1] = 0;
     }
     for (int i = 0; i < P->nlayers; i++) {
         struct stat st;
         long stamp = stat(P->layers[i].image, &st) ? 0 : (long)st.st_mtime ^ (long)st.st_size;
-        if (o->layer_tex[i] && !strcmp(o->layer_src[i], P->layers[i].image) && o->layer_stamp[i] == stamp)
-            continue;   // same file, same bytes: keep the texture
-        if (o->layer_tex[i]) {
-            glDeleteTextures(1, &o->layer_tex[i]);
-            o->layer_tex[i] = 0;
+        if (g_layers.color_tex[i] && !strcmp(g_layers.color_src[i], P->layers[i].image) &&
+            g_layers.color_stamp[i] == stamp && g_layers.color_cap[i] >= desired_cap) {
+            continue;
         }
-        snprintf(o->layer_src[i], sizeof o->layer_src[i], "%s", P->layers[i].image);
-        o->layer_stamp[i] = stamp;
+        if (g_layers.color_tex[i]) {
+            glDeleteTextures(1, &g_layers.color_tex[i]);
+            g_layers.color_tex[i] = 0;
+        }
+        snprintf(g_layers.color_src[i], sizeof g_layers.color_src[i], "%s", P->layers[i].image);
+        g_layers.color_stamp[i] = stamp;
+        g_layers.color_cap[i] = desired_cap;
 
-        
         int w, h, c;
         stbi_set_flip_vertically_on_load(1);
         unsigned char *img = stbi_load(P->layers[i].image, &w, &h, &c, 4);
         if (img) {
             int tw = w, th = h;
-            unsigned char *fitted = fit_texture(img, w, h, 4, texture_cap(o), &tw, &th);
-            o->layer_size[i][0] = tw;
-            o->layer_size[i][1] = th;
+            unsigned char *fitted = fit_texture(img, w, h, 4, desired_cap, &tw, &th);
+            g_layers.size[i][0] = (float)tw;
+            g_layers.size[i][1] = (float)th;
             glActiveTexture(GL_TEXTURE4 + i);
-            o->layer_tex[i] = texture(GL_LINEAR);
-            glBindTexture(GL_TEXTURE_2D, o->layer_tex[i]);
+            g_layers.color_tex[i] = texture(GL_LINEAR);
+            glBindTexture(GL_TEXTURE_2D, g_layers.color_tex[i]);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE,
                          fitted ? fitted : img);
             free(fitted);
             stbi_image_free(img);
-
         } else {
-            o->layer_size[i][0] = 0;
-            o->layer_size[i][1] = 0;
+            g_layers.size[i][0] = 0;
+            g_layers.size[i][1] = 0;
             fprintf(stderr, "Failed to load layer %d for %s: %s\n", i, o->name, P->layers[i].image);
         }
     }
 
     for (int i = P->nlayers; i < 4; i++) {
-        if (o->layer_depth_tex[i]) { glDeleteTextures(1, &o->layer_depth_tex[i]); o->layer_depth_tex[i] = 0; }
-        o->depth_src[i][0] = 0;
-        o->depth_stamp[i] = 0;
+        if (g_layers.depth_tex[i]) { glDeleteTextures(1, &g_layers.depth_tex[i]); g_layers.depth_tex[i] = 0; }
+        g_layers.depth_src[i][0] = 0;
+        g_layers.depth_stamp[i] = 0;
+        g_layers.depth_cap[i] = 0;
     }
     for (int i = 0; i < P->nlayers; i++) {
         if (!P->layers[i].depth_image[0]) {
-            if (o->layer_depth_tex[i]) { glDeleteTextures(1, &o->layer_depth_tex[i]); o->layer_depth_tex[i] = 0; }
-            o->depth_src[i][0] = 0;
-            o->depth_stamp[i] = 0;
+            if (g_layers.depth_tex[i]) { glDeleteTextures(1, &g_layers.depth_tex[i]); g_layers.depth_tex[i] = 0; }
+            g_layers.depth_src[i][0] = 0;
+            g_layers.depth_stamp[i] = 0;
+            g_layers.depth_cap[i] = 0;
             continue;
         }
         struct stat st;
         long stamp = stat(P->layers[i].depth_image, &st) ? 0 : (long)st.st_mtime ^ (long)st.st_size;
-        if (o->layer_depth_tex[i] && !strcmp(o->depth_src[i], P->layers[i].depth_image) && o->depth_stamp[i] == stamp)
+        if (g_layers.depth_tex[i] && !strcmp(g_layers.depth_src[i], P->layers[i].depth_image) &&
+            g_layers.depth_stamp[i] == stamp && g_layers.depth_cap[i] >= desired_cap) {
             continue;
-        if (o->layer_depth_tex[i]) { glDeleteTextures(1, &o->layer_depth_tex[i]); o->layer_depth_tex[i] = 0; }
-        snprintf(o->depth_src[i], sizeof o->depth_src[i], "%s", P->layers[i].depth_image);
-        o->depth_stamp[i] = stamp;
+        }
+        if (g_layers.depth_tex[i]) { glDeleteTextures(1, &g_layers.depth_tex[i]); g_layers.depth_tex[i] = 0; }
+        snprintf(g_layers.depth_src[i], sizeof g_layers.depth_src[i], "%s", P->layers[i].depth_image);
+        g_layers.depth_stamp[i] = stamp;
+        g_layers.depth_cap[i] = desired_cap;
 
         int w, h, c;
         stbi_set_flip_vertically_on_load(1);
         unsigned char *img = stbi_load(P->layers[i].depth_image, &w, &h, &c, 1);
         if (img) {
             int tw = w, th = h;
-            unsigned char *fitted = fit_texture(img, w, h, 1, texture_cap(o), &tw, &th);
+            unsigned char *fitted = fit_texture(img, w, h, 1, desired_cap, &tw, &th);
             glActiveTexture(GL_TEXTURE8 + i);
-            o->layer_depth_tex[i] = texture(GL_LINEAR);
-            glBindTexture(GL_TEXTURE_2D, o->layer_depth_tex[i]);
+            g_layers.depth_tex[i] = texture(GL_LINEAR);
+            glBindTexture(GL_TEXTURE_2D, g_layers.depth_tex[i]);
             glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, tw, th, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE,
                          fitted ? fitted : img);
             free(fitted);
             stbi_image_free(img);
-
         } else {
             fprintf(stderr, "Failed to load layer %d depth for %s: %s\n", i, o->name, P->layers[i].depth_image);
         }
+    }
+
+    // Sync shared layer handles across this output, all live outputs, and preview.o
+    // so no output can ever reference a deleted GL texture ID.
+    sync_shared_layers(o);
+    {
+        struct output *each;
+        wl_list_for_each(each, &outputs, link) sync_shared_layers(each);
+        if (preview.inited) sync_shared_layers(&preview.o);
     }
 
     if (local_img) {
@@ -1035,7 +1123,7 @@ void scene_texture(struct scene *s, const char *name, int w, int h, int channels
 }
 
 #define FRAME_PENDING_TIMEOUT 0.2   // 200 ms: well beyond 2-3 frame periods at 60 fps
-#define STARVED_PROBE_FPS 2.0       // low-rate probe rate for occluded outputs
+#define STARVED_PROBE_FPS 0.5       // low-rate probe rate for occluded outputs
 #define SLOW_SWAP_MS 50.0
 #define LOG_STARVE_GAP 1.0
 #define LOG_PAUSE_GAP 0.25
@@ -1287,13 +1375,22 @@ static void draw(struct output *o, double now) {
             glViewport(0, 0, o->buf_w, o->buf_h);
             glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, o->cells);
             glActiveTexture(GL_TEXTURE1); glBindTexture(GL_TEXTURE_2D, o->atlas);
-            glUseProgram(glyph_prog);
-            glUniform2f(GU.grid, s->cols, s->rows);
-            glUniform2f(GU.cell, o->cell_w, o->cell_h);
-            glUniform2f(GU.atlasSize, o->atlas_w, o->atlas_h);
-            glUniform1f(GU.tile, o->tile);
-            glUniform1f(GU.pad, PAD);
-            glUniform1f(GU.time, s->time);
+            if (preset_uses_simple_glyphs(P)) {
+                glUseProgram(glyph_simple_prog);
+                glUniform2f(GSU.grid, s->cols, s->rows);
+                glUniform2f(GSU.cell, o->cell_w, o->cell_h);
+                glUniform2f(GSU.atlasSize, o->atlas_w, o->atlas_h);
+                glUniform1f(GSU.tile, o->tile);
+                glUniform1f(GSU.pad, PAD);
+            } else {
+                glUseProgram(glyph_prog);
+                glUniform2f(GU.grid, s->cols, s->rows);
+                glUniform2f(GU.cell, o->cell_w, o->cell_h);
+                glUniform2f(GU.atlasSize, o->atlas_w, o->atlas_h);
+                glUniform1f(GU.tile, o->tile);
+                glUniform1f(GU.pad, PAD);
+                glUniform1f(GU.time, s->time);
+            }
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
         if (snapshot || o->preview) return;
@@ -1431,13 +1528,22 @@ static void draw(struct output *o, double now) {
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         glBindFramebuffer(GL_FRAMEBUFFER, o->target_fbo);
         glViewport(0, 0, o->buf_w, o->buf_h);
-        glUseProgram(glyph_prog);
-        glUniform2f(GU.grid, s->cols, s->rows);
-        glUniform2f(GU.cell, o->cell_w, o->cell_h);
-        glUniform2f(GU.atlasSize, o->atlas_w, o->atlas_h);
-        glUniform1f(GU.tile, o->tile);
-        glUniform1f(GU.pad, PAD);
-        glUniform1f(GU.time, s->time);
+        if (preset_uses_simple_glyphs(P)) {
+            glUseProgram(glyph_simple_prog);
+            glUniform2f(GSU.grid, s->cols, s->rows);
+            glUniform2f(GSU.cell, o->cell_w, o->cell_h);
+            glUniform2f(GSU.atlasSize, o->atlas_w, o->atlas_h);
+            glUniform1f(GSU.tile, o->tile);
+            glUniform1f(GSU.pad, PAD);
+        } else {
+            glUseProgram(glyph_prog);
+            glUniform2f(GU.grid, s->cols, s->rows);
+            glUniform2f(GU.cell, o->cell_w, o->cell_h);
+            glUniform2f(GU.atlasSize, o->atlas_w, o->atlas_h);
+            glUniform1f(GU.tile, o->tile);
+            glUniform1f(GU.pad, PAD);
+            glUniform1f(GU.time, s->time);
+        }
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     }
     if (snapshot || o->preview) return;
@@ -1547,8 +1653,7 @@ static void destroy_output(struct output *o) {
             if (o->atlas) glDeleteTextures(1, &o->atlas);
             if (o->data) glDeleteTextures(1, &o->data);
             if (o->depth_tex) glDeleteTextures(1, &o->depth_tex);
-            for (int i = 0; i < 4; i++) if (o->layer_tex[i]) glDeleteTextures(1, &o->layer_tex[i]);
-            for (int i = 0; i < 4; i++) if (o->layer_depth_tex[i]) glDeleteTextures(1, &o->layer_depth_tex[i]);
+            // o->layer_tex[] and o->layer_depth_tex[] are owned by g_layers (shared across outputs).
             for (int i = 0; i < o->ntextures; i++) if (o->textures[i].tex) glDeleteTextures(1, &o->textures[i].tex);
             if (o->fbo) glDeleteFramebuffers(1, &o->fbo);
             if (o->sstack) { stack_output_free(o->sstack); o->sstack = NULL; }
@@ -1817,9 +1922,9 @@ static int gl_state_save(struct gl_saved *st) {
         glGetIntegerv(GL_TEXTURE_BINDING_2D, &st->tex[i]);
     }
     glActiveTexture(st->active_tex);
-    save_uniforms(&cell_unis);
-    save_uniforms(&glyph_unis);
-    stack_save_uniforms();
+    // Stack programs re-upload every uniform each draw(); avoid expensive glGetUniform*
+    // roundtrips on them. Only snapshot legacy cell_prog uniforms when not in stack mode.
+    if (P && !P->stack) save_uniforms(&cell_unis);
     return 1;
 }
 
@@ -1831,9 +1936,8 @@ static void gl_state_restore(struct gl_saved *st) {
     glActiveTexture(st->active_tex);
     glBindFramebuffer(GL_FRAMEBUFFER, st->fbo);
     glViewport(st->viewport[0], st->viewport[1], st->viewport[2], st->viewport[3]);
-    restore_uniforms(&glyph_unis);
-    restore_uniforms(&cell_unis);
-    stack_restore_uniforms();
+    apply_glyph_preset_uniforms(P);
+    if (P && !P->stack) restore_uniforms(&cell_unis);
     glUseProgram(st->prog);
     preview_restore_context(st->prev_draw, st->prev_read, st->switched);
 }
@@ -1955,6 +2059,13 @@ static int render_preview_frame(int min_x, int min_y, int max_x, int max_y, int 
     return ok;
 }
 
+static double preview_fps_cap(void) {
+    double f = options.fps;
+    if (f < 12.0) f = 12.0;
+    if (f > 30.0) f = 30.0;
+    return f;
+}
+
 static void preview_client_close(void) {
     if (preview.client_fd >= 0) {
         close(preview.client_fd);
@@ -1963,6 +2074,22 @@ static void preview_client_close(void) {
     preview.req_len = 0;
     preview.pending = 0;
     preview.send_off = preview.send_len = 0;
+    free(preview.send_buf);
+    preview.send_buf = NULL;
+    preview.send_cap = 0;
+    free(preview.row_buf);
+    preview.row_buf = NULL;
+    preview.row_cap = 0;
+    if (preview.capture_tex || preview.capture_fbo) {
+        EGLSurface prev_draw = EGL_NO_SURFACE, prev_read = EGL_NO_SURFACE;
+        int switched = 0;
+        if (preview_ensure_context(&prev_draw, &prev_read, &switched)) {
+            if (preview.capture_fbo) { glDeleteFramebuffers(1, &preview.capture_fbo); preview.capture_fbo = 0; }
+            if (preview.capture_tex) { glDeleteTextures(1, &preview.capture_tex); preview.capture_tex = 0; }
+            preview.capture_w = preview.capture_h = 0;
+            preview_restore_context(prev_draw, prev_read, switched);
+        }
+    }
 }
 
 static void preview_socket_init(void) {
@@ -2082,7 +2209,8 @@ static void preview_flush_client(void) {
 static void preview_process(double now) {
     if (preview.client_fd < 0 || !preview.pending) return;
     if (preview.send_off < preview.send_len) return;
-    if (now < preview.last_render + 1.0 / 60.0) return;
+    double interval = 1.0 / preview_fps_cap();
+    if (now < preview.last_render + interval) return;
     preview.last_render = now;   // also caps retries while no output context is ready
     int *b = preview.req_bounds;
     if (!render_preview_frame(b[0], b[1], b[2], b[3], preview.req_max_dim, preview.req_bypass)) return;
@@ -2092,7 +2220,7 @@ static void preview_process(double now) {
 
 static int preview_poll_timeout(void) {
     if (preview.client_fd < 0 || !preview.pending || preview.send_off < preview.send_len) return -1;
-    double wait = preview.last_render + 1.0 / 60.0 - now_seconds();
+    double wait = preview.last_render + 1.0 / preview_fps_cap() - now_seconds();
     if (wait <= 0) return 0;
     int ms = (int)ceil(wait * 1000.0);
     return ms < 1 ? 1 : ms;
@@ -2111,11 +2239,10 @@ static int take_snapshot(int width, int height, double seconds, float px, float 
     EGLint count;
     static const EGLint config_attribs[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
                                             EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};
-    static const EGLint context_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     if (!egl_display || !eglInitialize(egl_display, NULL, NULL) || !eglBindAPI(EGL_OPENGL_ES_API) ||
         !eglChooseConfig(egl_display, config_attribs, &egl_config, 1, &count) || !count ||
-        !(egl_context = eglCreateContext(egl_display, egl_config, EGL_NO_CONTEXT, context_attribs))) {
-        fprintf(stderr, "asciiscape-engine: no offscreen OpenGL ES 2 (EGL surfaceless)\n");
+        !(egl_context = create_gles_context(egl_display, egl_config))) {
+        fprintf(stderr, "asciiscape-engine: no offscreen OpenGL ES 2/3 (EGL surfaceless)\n");
         return 1;
     }
     struct output *o = calloc(1, sizeof *o);
@@ -3058,11 +3185,10 @@ int main(int argc, char **argv) {
     EGLint count;
     static const EGLint config_attribs[] = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT, EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
                                             EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT, EGL_NONE};
-    static const EGLint context_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     if (!eglInitialize(egl_display, NULL, NULL) || !eglBindAPI(EGL_OPENGL_ES_API) ||
         !eglChooseConfig(egl_display, config_attribs, &egl_config, 1, &count) || !count ||
-        !(egl_context = eglCreateContext(egl_display, egl_config, EGL_NO_CONTEXT, context_attribs))) {
-        fprintf(stderr, "asciiscape-engine: no OpenGL ES 2 through EGL\n");
+        !(egl_context = create_gles_context(egl_display, egl_config))) {
+        fprintf(stderr, "asciiscape-engine: no OpenGL ES 2/3 through EGL\n");
         return 1;
     }
     globals_ready = 1;

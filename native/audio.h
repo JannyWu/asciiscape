@@ -6,7 +6,7 @@
 #define AUDIO_BANDS 64
 #define AUDIO_SAMPLE_RATE 48000
 #define AUDIO_FFT_SIZE 1024
-#define AUDIO_HOP_SIZE 256
+#define AUDIO_HOP_SIZE 512
 // Wave history ring: recent audio sampled at 32 Hz for ~3 s. Each row/texel
 // carries RGBA8: columns 0..63 R=fast band, G=slow band; columns 64..67
 // R=fast level/bass/mid/treble, G=slow. Exposed to stack shaders as a small

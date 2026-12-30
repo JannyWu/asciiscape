@@ -51,6 +51,7 @@ package() {
   install -m644 gui.py preview.py canvas_logic.py layer_ids.py workspace_model.py depth_ai.py auto_depth.py style.css doctor.py VERSION \
     "$pkgdir/usr/share/asciiscape/"
   install -m755 tray.py "$pkgdir/usr/share/asciiscape/"
+  install -Dm644 assets/tray-32.png assets/tray-64.png -t "$pkgdir/usr/share/asciiscape/assets/"
   cp -r wallpapers "$pkgdir/usr/share/asciiscape/"
   # The GUI writes its working spec to ~/.config; never ship a stale one.
   rm -f "$pkgdir/usr/share/asciiscape/wallpapers/specs/my_image.json"

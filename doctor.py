@@ -98,8 +98,8 @@ def engine_version_text(version_file=None, pkgbuild=None, engine=ENGINE_PATH):
     return reported, expected, bool(reported and (expected is None or reported == expected))
 
 
-def check_version():
-    reported, expected, ok = engine_version_text(VERSION_FILE, PKGBUILD_PATH, ENGINE_PATH)
+def check_version(engine=ENGINE_PATH):
+    reported, expected, ok = engine_version_text(VERSION_FILE, PKGBUILD_PATH, engine)
     lines = [f"engine: {reported or 'not reported (engine --version failed)'}"]
     if expected:
         lines.append(f"expected: {expected}")
@@ -108,7 +108,7 @@ def check_version():
         lines.append(f"package: {out.strip()}")
     else:
         lines.append("package: not installed via pacman (checkout or another install)")
-    lines.append(f"engine path: {ENGINE_PATH}")
+    lines.append(f"engine path: {engine}")
     lines.append(f"lib path: {LIB_PATH}")
     lines.append(f"spec path: {SPEC_PATH}")
     return {"name": "Version & paths", "status": "OK" if ok else "FAIL", "lines": lines}
@@ -213,7 +213,7 @@ def check_layout(engine=ENGINE_PATH):
     return {"name": "Monitor layout", "status": status, "lines": lines}
 
 
-def check_audio(engine_pid=None):
+def check_audio(engine_pid=None, engine=ENGINE_PATH, engine_info=None):
     lines = []
     status = "OK"
     parec = shutil.which("parec")
@@ -249,13 +249,15 @@ def check_audio(engine_pid=None):
             lines.append("parec children: none running")
     if not any("=active" in s for s in states):
         status = "WARN"
-    # engine --info audio line if available
+    # Reuse engine --info audio line collected by check_session_info when available.
     try:
-        rc, out, _ = run_cmd([ENGINE_PATH, "--info"], timeout=8)
-        if rc == 0:
-            a = parse_engine_info(out).get("audio", "")
-            if a:
-                lines.append("engine: " + a)
+        if engine_info is not None:
+            a = engine_info.get("audio", "")
+        else:
+            rc, out, _ = run_cmd([engine, "--info"], timeout=8)
+            a = parse_engine_info(out).get("audio", "") if rc == 0 else ""
+        if a:
+            lines.append("engine: " + a)
     except Exception:
         pass
     return {"name": "Audio backend", "status": status, "lines": lines}
@@ -456,11 +458,11 @@ def check_journal():
 
 def collect_report(engine=ENGINE_PATH, lib=LIB_PATH):
     sections = []
-    sections.append(check_version())
-    sess, _ = check_session_info(engine, lib)
+    sections.append(check_version(engine))
+    sess, info = check_session_info(engine, lib)
     sections.append(sess)
     sections.append(check_layout(engine))
-    sections.append(check_audio())
+    sections.append(check_audio(engine=engine, engine_info=info))
     sections.append(check_python_deps())
     sections.append(check_clipboard())
     sections.append(check_depth())

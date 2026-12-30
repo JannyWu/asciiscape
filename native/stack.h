@@ -109,6 +109,7 @@ struct stack_spec *stack_spec_parse(const struct json *root, const char *lib,
 void stack_spec_free(struct stack_spec *spec);
 
 // Compile/cache built-in and module programs (GL context must be current).
+void stack_set_es3_mrt(int enabled, void *draw_buffers_fn);
 int stack_prepare(struct stack_spec *spec);
 void stack_release_manifest(void);
 

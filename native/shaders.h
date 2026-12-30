@@ -108,3 +108,11 @@ static const char GLYPHS[] =
     "vec3 leak=vec3(1.0,0.42,0.12)*smoothstep(0.75,0.0,length((v_uv-a)*vec2(1.4,1.0)))+vec3(0.95,0.2,0.45)*smoothstep(0.6,0.0,length((v_uv-b)*vec2(1.4,1.0)))*0.7;\n"
     "col=1.0-(1.0-col)*(1.0-clamp(leak*0.55*fxE.z,0.0,1.0));}\n"
     "gl_FragColor=vec4(clamp(col,0.0,1.0),1.0);}";
+static const char GLYPHS_SIMPLE[] =
+    "precision highp float;varying vec2 v_uv;uniform sampler2D cells,atlas;uniform vec2 grid,cell,atlasSize;uniform float tile,pad,fill,glyphs;uniform vec3 bg;\n"
+    "void main(){vec2 p=v_uv;vec4 d=texture2D(cells,(floor(p*grid)+0.5)/grid);vec2 l=fract(vec2(p.x,1.0-p.y)*grid);\n"
+    "float g=floor(d.r*255.0+0.5),v=g/max(glyphs-1.0,1.0);\n"
+    "vec3 under=bg+d.gba*fill*v;\n"
+    "float cols=floor(atlasSize.x/tile);\n"
+    "vec2 uv=(vec2(mod(g,cols)*tile,floor(g/cols)*(ceil(cell.y)+pad*2.0))+pad+l*cell)/atlasSize;\n"
+    "gl_FragColor=vec4(clamp(mix(under,d.gba,texture2D(atlas,uv).a),0.0,1.0),1.0);}";
