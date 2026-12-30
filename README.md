@@ -55,7 +55,12 @@ Or build and install the Arch package from the checkout with `makepkg -si`. Ther
 1. Launch **Asciiscape** from the application menu or run `asciiscape`.
 2. Add an image to a layer and position it on the canvas; set the cell size (smaller cells mean more detail and more GPU cost).
 3. Adjust parallax and inflate; a depth map is generated in the background, or use **Generate Depth** / **Select Depth**.
-4. Add effect modules and press **Start** to run the engine while the editor is open; **Start service** installs the user service so the wallpaper keeps running after you close the editor.
+4. Add effect modules and press **Start** to run the engine while the editor is open; **Start service** installs the user service (`asciiscape.service`) and enables the persistent system tray (`asciiscape-tray.service`) so the wallpaper keeps running after you close the editor.
+
+### System Tray
+Asciiscape ships a persistent system tray daemon (`tray.py`, managed as `asciiscape-tray.service` when **Start service** is enabled):
+- **Left-click**: reopen or raise the Asciiscape editor window.
+- **Right-click menu**: start or stop the wallpaper engine, kill everything (engine, editor, and tray), or quit the tray icon.
 
 Without the ONNX package, use **Export Template** and paint a depth map, or generate one in the browser with the OWL3D Depth Map Generator (https://owl3d.com/tools/depth-map-generator), which runs the same Depth Anything V2 Small model (Apache-2.0) locally in the browser; assign the result with **Select Depth**.
 
@@ -92,6 +97,7 @@ Flags: `--spec FILE`, `--lib DIR`, `--snapshot OUT.png|-`, `--size WxH`, `--seco
 | `gui.py`, `wallpapers/specs/stack/` | GTK 4 editor and the effect module manifest with GLSL shaders |
 | `preview.py`, `canvas_logic.py`, `workspace_model.py` | Preview client, canvas geometry and GTK-free config/spec model |
 | `depth_ai.py`, `auto_depth.py`, `doctor.py` | AI depth inference, background controller and diagnostics |
+| `tray.py` | Persistent system tray icon (`org.kde.StatusNotifierItem` / `com.canonical.dbusmenu`) and `asciiscape-tray.service` |
 
 Detailed reference: [architecture](docs/architecture.md), [effects](docs/effects.md), [audio](docs/audio.md), [troubleshooting](docs/troubleshooting.md).
 
@@ -104,7 +110,7 @@ Detailed reference: [architecture](docs/architecture.md), [effects](docs/effects
 | `~/.config/asciiscape/presets/`, `~/.cache/asciiscape/` | saved user presets; depth model and cached depth maps |
 
 ## Credits
-The ASCII cell renderer and shader design are based on [asciiscape](https://github.com/cYoren/asciiscape) by cYoren (MIT, `licenses/cYoren-MIT.txt`). The fluid preset is ported from [asciify](https://asciify.org) (MIT, `licenses/asciify-engine-MIT.txt`). Image loading uses stb_image (`licenses/stb_image-MIT.txt`). AI depth maps use Depth Anything V2 Small (Apache-2.0, `licenses/depth-anything-v2-NOTICE.txt`).
+The ASCII cell renderer and shader design are based on [asciipaper-engine](https://github.com/cYoren/asciipaper-engine) by cYoren (MIT, `licenses/cYoren-MIT.txt`). The fluid preset is ported from [asciify](https://asciify.org) (MIT, `licenses/asciify-engine-MIT.txt`). Image loading uses stb_image (`licenses/stb_image-MIT.txt`). The vendored Wayland layer-shell protocol (`native/wlr-layer-shell-unstable-v1.xml`) is MIT-licensed (`licenses/wlr-layer-shell-MIT.txt`). AI depth maps use Depth Anything V2 Small (Apache-2.0, `licenses/depth-anything-v2-NOTICE.txt`).
 
 ## License
 GPL-3.0-or-later. See `LICENSE` and the third-party notices in `licenses/`.

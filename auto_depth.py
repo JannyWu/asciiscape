@@ -26,8 +26,16 @@ Behaviour:
 """
 import os
 import re
+import stat
 
 from depth_ai import CACHE_DIR, cache_path_for_image, generate
+
+
+def _is_regular_file(path):
+    try:
+        return stat.S_ISREG(os.stat(path).st_mode)
+    except OSError:
+        return False
 
 # Cache-managed generated maps are named depth_<16-hex-key>.png in CACHE_DIR.
 _DEPTH_CACHE_FILE = re.compile(r"^depth_[0-9a-f]{16}\.png$")
@@ -145,7 +153,15 @@ class AutoDepthController:
             return "skipped"
         if not manual and not auto_enabled:
             return "skipped"
-        cp = self._cache_path(image_path)
+        if not _is_regular_file(image_path):
+            if manual:
+                self.status(f"Depth map unavailable: not a regular file ({image_path})", True)
+            return "skipped"
+        try:
+            cp = self._cache_path(image_path)
+        except OSError as e:
+            self.status(f"Depth map unavailable: {e}", True)
+            return "skipped"
         if self._exists(cp):
             self._apply_if_current(layer_id, image_path, cp)
             return "manual-cache" if manual else "cache"
@@ -162,7 +178,14 @@ class AutoDepthController:
         self._tokens.pop(layer_id, None)
         if self._latest.get(layer_id) != image_path:
             return
-        cp = self._cache_path(image_path)
+        if not _is_regular_file(image_path):
+            self.status(f"Depth map unavailable: not a regular file ({image_path})", True)
+            return
+        try:
+            cp = self._cache_path(image_path)
+        except OSError as e:
+            self.status(f"Depth map unavailable: {e}", True)
+            return
         if self._exists(cp):
             self._apply_if_current(layer_id, image_path, cp)
             return

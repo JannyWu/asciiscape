@@ -2,6 +2,7 @@
 emission and stale-daemon helpers. Imported by gui.py and unit tests."""
 import copy
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -11,6 +12,37 @@ from layer_ids import ensure_layer_ids, sanitize_layers
 
 CONFIG_VERSION = 2
 MAX_LAYERS = 4
+
+
+def _finite_float(value, default, lo=None, hi=None):
+    """Coerce value to a finite float, falling back to default and optionally clamping."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        v = float(default)
+    if not math.isfinite(v):
+        v = float(default)
+    if lo is not None:
+        v = max(float(lo), v)
+    if hi is not None:
+        v = min(float(hi), v)
+    return v
+
+
+def _safe_int(value, default, lo=None, hi=None):
+    try:
+        f = float(value)
+        if not math.isfinite(f):
+            v = int(default)
+        else:
+            v = int(round(f))
+    except (TypeError, ValueError):
+        v = int(default)
+    if lo is not None:
+        v = max(int(lo), v)
+    if hi is not None:
+        v = min(int(hi), v)
+    return v
 
 
 def _clean_step_float(x):
@@ -160,20 +192,9 @@ def _clamp_param(manifest, module_id, param_id, value):
     if t == "bool":
         return bool(value)
     if t == "float":
-        try:
-            v = float(value)
-        except (TypeError, ValueError):
-            return p["default"]
-        if p.get("min") is not None:
-            v = max(float(p["min"]), v)
-        if p.get("max") is not None:
-            v = min(float(p["max"]), v)
-        return v
+        return _finite_float(value, p["default"], p.get("min"), p.get("max"))
     if t in ("int", "enum"):
-        try:
-            v = int(round(float(value)))
-        except (TypeError, ValueError):
-            v = int(p["default"])
+        v = _safe_int(value, p["default"])
         if t == "enum":
             vals = [o["value"] for o in p["options"]]
             return v if v in vals else int(p["default"])
@@ -215,21 +236,25 @@ def _sanitize_v2_layers(raw_layers, manifest):
     for layer in layers:
         mods = layer.get("modules")
         layer["modules"] = [copy.deepcopy(m) for m in mods] if isinstance(mods, list) else []
-        try:
-            op = float(layer.get("opacity", 1.0))
-        except (TypeError, ValueError):
-            op = 1.0
-        layer["opacity"] = max(0.0, min(1.0, op))
-        # Keep stored rotation (radians) exactly as-is.
-        try:
-            layer["rotation"] = float(layer.get("rotation", 0.0))
-        except (TypeError, ValueError):
-            layer["rotation"] = 0.0
-        try:
-            inf = float(layer.get("inflate", 0.0))
-        except (TypeError, ValueError):
-            inf = 0.0
-        layer["inflate"] = max(0.0, min(1.0, inf))
+        layer["opacity"] = _finite_float(layer.get("opacity", 1.0), 1.0, 0.0, 1.0)
+        # Keep stored rotation (radians) exactly as-is (must be finite).
+        layer["rotation"] = _finite_float(layer.get("rotation", 0.0), 0.0)
+        layer["inflate"] = _finite_float(layer.get("inflate", 0.0), 0.0, 0.0, 1.0)
+        layer["x"] = _finite_float(layer.get("x", 0), 0.0)
+        layer["y"] = _finite_float(layer.get("y", 0), 0.0)
+        layer["w"] = _finite_float(layer.get("w", 300), 300.0, 1.0)
+        layer["h"] = _finite_float(layer.get("h", 200), 200.0, 1.0)
+        layer["zoom"] = _finite_float(layer.get("zoom", 1.0), 1.0, 0.1)
+        layer["pan_x"] = _finite_float(layer.get("pan_x", 0.0), 0.0)
+        layer["pan_y"] = _finite_float(layer.get("pan_y", 0.0), 0.0)
+        layer["parallax_str"] = _finite_float(layer.get("parallax_str", 0.01), 0.01)
+        layer["blend"] = _safe_int(layer.get("blend", 0), 0, 0, len(BLEND_NAMES) - 1)
+        layer["brightness"] = _finite_float(layer.get("brightness", 1.0), 1.0)
+        layer["contrast"] = _finite_float(layer.get("contrast", 1.0), 1.0)
+        layer["saturation"] = _finite_float(layer.get("saturation", 1.0), 1.0)
+        layer["gamma"] = _finite_float(layer.get("gamma", 1.0), 1.0, 0.01)
+        layer["hue_shift"] = _finite_float(layer.get("hue_shift", 0.0), 0.0)
+        layer["duotone_intensity"] = _finite_float(layer.get("duotone_intensity", 1.0), 1.0, 0.0, 1.0)
         for m in layer["modules"]:
             if isinstance(m, dict):
                 _normalize_module_instance(m, manifest)
@@ -288,8 +313,9 @@ def _normalize_module_instance(inst, manifest):
         if k in full:
             full[k] = _clamp_param(manifest, mid, k, v)
     inst["params"] = full
+    inst["amount"] = _finite_float(inst.get("amount", 1.0), 1.0)
     if mdef.get("usesDirection"):
-        inst.setdefault("direction", 0.0)
+        inst["direction"] = _finite_float(inst.get("direction", 0.0), 0.0)
     else:
         inst.pop("direction", None)
 
@@ -305,11 +331,7 @@ def _sanitize_v2_master(raw_master, manifest):
         if f["type"] == "bool":
             fixed[fid] = bool(val)
         else:
-            try:
-                v = float(val)
-            except (TypeError, ValueError):
-                v = float(f["default"])
-            fixed[fid] = max(float(f["min"]), min(float(f["max"]), v))
+            fixed[fid] = _finite_float(val, f["default"], f["min"], f["max"])
     mods = raw_master.get("modules") if isinstance(raw_master.get("modules"), list) else []
     out_mods = []
     for m in mods:
@@ -365,9 +387,21 @@ def migrate_config(raw, manifest):
     out = {}
     # Common presentation/engine/UI keys with defaults.
     for k, v in PRESENTATION_DEFAULTS.items():
-        out[k] = raw.get(k, v)
+        rv = raw.get(k, v)
+        if isinstance(v, float):
+            out[k] = _finite_float(rv, v)
+        elif isinstance(v, int) and not isinstance(v, bool):
+            out[k] = _safe_int(rv, v)
+        else:
+            out[k] = rv
     for k, v in ENGINE_DEFAULTS.items():
-        out[k] = raw.get(k, v)
+        rv = raw.get(k, v)
+        if isinstance(v, bool):
+            out[k] = bool(rv)
+        elif isinstance(v, float):
+            out[k] = _finite_float(rv, v)
+        else:
+            out[k] = rv
     for k, v in UI_DEFAULTS.items():
         rv = raw.get(k, v)
         if isinstance(rv, bool):
@@ -428,23 +462,19 @@ def _emit_module(inst, manifest):
         else:
             params[pid] = str(v)
     out["params"] = params
-    out["amount"] = float(m.get("amount", 1.0))
+    out["amount"] = _finite_float(m.get("amount", 1.0), 1.0)
     out["data"] = "source" if m.get("data") == "source" else "previous"
     if mdef["kind"] == "contribution":
         blend = m.get("blend", 0)
         if isinstance(blend, str):
             out["blend"] = blend if blend in BLEND_NAMES else "normal"
         else:
-            try:
-                bi = int(blend)
-            except (TypeError, ValueError):
-                bi = 0
-            bi = max(0, min(5, bi))
+            bi = _safe_int(blend, 0, 0, 5)
             out["blend"] = BLEND_NAMES[bi]
     else:
         out.pop("blend", None)
     if mdef.get("usesDirection"):
-        out["direction"] = float(m.get("direction", 0.0))
+        out["direction"] = _finite_float(m.get("direction", 0.0), 0.0)
     return out
 
 
@@ -459,14 +489,14 @@ def emit_stack_spec(config, monitor_geometry, manifest):
         },
         "charset": config.get("charset", PRESENTATION_DEFAULTS["charset"]),
         "font": config.get("font", PRESENTATION_DEFAULTS["font"]),
-        "cell": float(config.get("cell", PRESENTATION_DEFAULTS["cell"])),
-        "aspect": float(config.get("aspect", PRESENTATION_DEFAULTS["aspect"])),
-        "maxCells": float(config.get("max_cells", PRESENTATION_DEFAULTS["max_cells"])),
-        "weight": float(config.get("weight", PRESENTATION_DEFAULTS["weight"])),
-        "fill": float(config.get("fill", PRESENTATION_DEFAULTS["fill"])),
+        "cell": _finite_float(config.get("cell", PRESENTATION_DEFAULTS["cell"]), PRESENTATION_DEFAULTS["cell"], 1.0),
+        "aspect": _finite_float(config.get("aspect", PRESENTATION_DEFAULTS["aspect"]), PRESENTATION_DEFAULTS["aspect"], 0.05),
+        "maxCells": _finite_float(config.get("max_cells", PRESENTATION_DEFAULTS["max_cells"]), PRESENTATION_DEFAULTS["max_cells"], 100.0),
+        "weight": _finite_float(config.get("weight", PRESENTATION_DEFAULTS["weight"]), PRESENTATION_DEFAULTS["weight"], 0.0),
+        "fill": _finite_float(config.get("fill", PRESENTATION_DEFAULTS["fill"]), PRESENTATION_DEFAULTS["fill"], 0.0, 1.0),
         "background": config.get("background", PRESENTATION_DEFAULTS["background"]),
-        "shape": int(config.get("shape", 0)),
-        "dither": int(config.get("dither", 0)),
+        "shape": _safe_int(config.get("shape", 0), 0, 0),
+        "dither": _safe_int(config.get("dither", 0), 0, 0),
         "layout": [],
         "layers": [],
     }
@@ -479,7 +509,13 @@ def emit_stack_spec(config, monitor_geometry, manifest):
     if isinstance(palette, list) and palette:
         spec["palette"] = [str(c).strip() for c in palette if str(c).strip()]
     for name, geo in (monitor_geometry or {}).items():
-        spec["layout"].append({"name": name, "x": geo["x"], "y": geo["y"], "w": geo["w"], "h": geo["h"]})
+        spec["layout"].append({
+            "name": name,
+            "x": _finite_float(geo.get("x", 0.0), 0.0),
+            "y": _finite_float(geo.get("y", 0.0), 0.0),
+            "w": _finite_float(geo.get("w", 0.0), 0.0, 0.0),
+            "h": _finite_float(geo.get("h", 0.0), 0.0, 0.0),
+        })
     for layer in layers:
         if not layer.get("image"):
             continue
@@ -492,21 +528,30 @@ def emit_stack_spec(config, monitor_geometry, manifest):
             "id": layer.get("id", ""),
             "image": layer["image"],
             "depth_image": layer.get("depth_image", ""),
-            "rect": [layer.get("x", 0), layer.get("y", 0), layer.get("w", 300), layer.get("h", 200)],
-            "transform": [layer.get("zoom", 1.0), layer.get("pan_x", 0.0),
-                          layer.get("pan_y", 0.0), layer.get("parallax_str", 0.01)],
-            "rotation": float(layer.get("rotation", 0.0)),
-            "opacity": max(0.0, min(1.0, float(layer.get("opacity", 1.0)))),
-            "inflate": max(0.0, min(1.0, float(layer.get("inflate", 0.0)))),
-            "blend": int(layer.get("blend", 0)),
-            "brightness": layer.get("brightness", 1.0),
-            "contrast": layer.get("contrast", 1.0),
-            "saturation": layer.get("saturation", 1.0),
-            "gamma": layer.get("gamma", 1.0),
-            "hue_shift": layer.get("hue_shift", 0.0),
+            "rect": [
+                _finite_float(layer.get("x", 0), 0.0),
+                _finite_float(layer.get("y", 0), 0.0),
+                _finite_float(layer.get("w", 300), 300.0, 1.0),
+                _finite_float(layer.get("h", 200), 200.0, 1.0),
+            ],
+            "transform": [
+                _finite_float(layer.get("zoom", 1.0), 1.0, 0.1),
+                _finite_float(layer.get("pan_x", 0.0), 0.0),
+                _finite_float(layer.get("pan_y", 0.0), 0.0),
+                _finite_float(layer.get("parallax_str", 0.01), 0.01),
+            ],
+            "rotation": _finite_float(layer.get("rotation", 0.0), 0.0),
+            "opacity": _finite_float(layer.get("opacity", 1.0), 1.0, 0.0, 1.0),
+            "inflate": _finite_float(layer.get("inflate", 0.0), 0.0, 0.0, 1.0),
+            "blend": _safe_int(layer.get("blend", 0), 0, 0, len(BLEND_NAMES) - 1),
+            "brightness": _finite_float(layer.get("brightness", 1.0), 1.0),
+            "contrast": _finite_float(layer.get("contrast", 1.0), 1.0),
+            "saturation": _finite_float(layer.get("saturation", 1.0), 1.0),
+            "gamma": _finite_float(layer.get("gamma", 1.0), 1.0, 0.01),
+            "hue_shift": _finite_float(layer.get("hue_shift", 0.0), 0.0),
             "invert": bool(layer.get("invert", False)),
             "duotone_enabled": bool(layer.get("duotone_enabled", False)),
-            "duotone_intensity": layer.get("duotone_intensity", 1.0),
+            "duotone_intensity": _finite_float(layer.get("duotone_intensity", 1.0), 1.0, 0.0, 1.0),
             "duotone_shadow": layer.get("duotone_shadow_hex", "#000000"),
             "duotone_high": layer.get("duotone_high_hex", "#ffffff"),
             "modules": lmods,
@@ -522,7 +567,7 @@ def emit_stack_spec(config, monitor_geometry, manifest):
     for f in manifest["fixed"]:
         fid = f["id"]
         val = fixed_in.get(fid, f["default"])
-        fixed[fid] = bool(val) if f["type"] == "bool" else float(val)
+        fixed[fid] = bool(val) if f["type"] == "bool" else _finite_float(val, f["default"], f.get("min"), f.get("max"))
     spec["master"] = {"fixed": fixed, "modules": master_mods}
     return spec
 
@@ -550,8 +595,13 @@ def parse_print_layout(text):
         if not isinstance(name, str) or not name:
             continue
         try:
-            out[name] = {"x": float(m.get("x", 0.0)), "y": float(m.get("y", 0.0)),
-                         "w": float(m.get("w", 0.0)), "h": float(m.get("h", 0.0)), "id": -1}
+            mx = float(m.get("x", 0.0))
+            my = float(m.get("y", 0.0))
+            mw = float(m.get("w", 0.0))
+            mh = float(m.get("h", 0.0))
+            if not all(math.isfinite(v) for v in (mx, my, mw, mh)):
+                continue
+            out[name] = {"x": mx, "y": my, "w": mw, "h": mh, "id": -1}
         except (TypeError, ValueError):
             continue
     return out
@@ -566,8 +616,38 @@ SERVICE_MEMORY_HIGH_MB = 300
 SERVICE_RUNTIME_MAX_SEC = 86400
 
 
+def _has_control_chars(text):
+    return any(ord(c) < 0x20 or ord(c) == 0x7F for c in text)
+
+
+def systemd_quote_arg(arg):
+    """Validate and quote a single argument for systemd ExecStart=.
+
+    Rejects newlines and other ASCII control characters, escapes backslashes,
+    double quotes, and `%` specifiers (`%%`), and wraps in double quotes.
+    """
+    if not isinstance(arg, str) or not arg:
+        raise ValueError("systemd ExecStart argument must be a non-empty string")
+    if _has_control_chars(arg):
+        raise ValueError("systemd ExecStart argument contains control characters")
+    escaped = arg.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return f'"{escaped}"'
+
+
+def format_systemd_exec_start(argv):
+    """Format an argument sequence into a safe systemd ExecStart= command line."""
+    if not argv:
+        raise ValueError("systemd ExecStart argv must not be empty")
+    return " ".join(systemd_quote_arg(a) for a in argv)
+
+
 def service_unit_text(exec_start, after_units):
     """Return the generated systemd user unit text for the background service."""
+    if not isinstance(exec_start, str) or not exec_start or _has_control_chars(exec_start):
+        raise ValueError("invalid ExecStart value for systemd unit")
+    for u in after_units:
+        if not isinstance(u, str) or not u or _has_control_chars(u) or any(c.isspace() for c in u):
+            raise ValueError(f"invalid systemd unit name in After=: {u!r}")
     return f"""[Unit]
 Description=Asciiscape Wallpaper Engine
 After={' '.join(after_units)}
@@ -606,6 +686,24 @@ UMask=0077
 
 [Install]
 WantedBy=default.target
+"""
+
+
+def tray_service_unit_text(python_path, tray_path):
+    """Return the generated systemd user unit text for the persistent system tray."""
+    exec_start = format_systemd_exec_start([python_path, tray_path])
+    return f"""[Unit]
+Description=Asciiscape System Tray
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+ExecStart={exec_start}
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target
 """
 
 

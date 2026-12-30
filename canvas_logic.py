@@ -28,11 +28,11 @@ class CanvasLogic:
         self.min_y = min(m["y"] for m in self.monitor_geometry.values())
         max_x = max(m["x"] + m["w"] for m in self.monitor_geometry.values())
         max_y = max(m["y"] + m["h"] for m in self.monitor_geometry.values())
-        self.width = max_x - self.min_x
-        self.height = max_y - self.min_y
+        self.width = max(1.0, max_x - self.min_x)
+        self.height = max(1.0, max_y - self.min_y)
 
     def get_transform(self, widget_w, widget_h):
-        if widget_w <= 1 or widget_h <= 1:
+        if widget_w <= 1 or widget_h <= 1 or self.width <= 0 or self.height <= 0:
             return 1.0, 0.0, 0.0
         # Base scale fits the monitors exactly at zoom 1.0
         base_scale = min(widget_w / self.width, widget_h / self.height)
@@ -56,7 +56,7 @@ class CanvasLogic:
         threshold = 20
 
         # 1. Check handles of the currently selected layer FIRST
-        if selected_idx >= 0:
+        if 0 <= selected_idx < len(layers) and layers[selected_idx].get("image"):
             layer = layers[selected_idx]
             lx, ly, lw, lh = self.canvas_to_widget(layer["x"], layer["y"], layer["w"], layer["h"], widget_w, widget_h)
             
@@ -79,6 +79,8 @@ class CanvasLogic:
     def apply_drag(self, mode, start_layer, dx, dy, widget_w, widget_h, shift_pressed):
         layer = copy.deepcopy(start_layer)
         scale, ox, oy = self.get_transform(widget_w, widget_h)
+        if scale <= 0:
+            return layer
         cdx = dx / scale
         cdy = dy / scale
 
@@ -100,7 +102,8 @@ class CanvasLogic:
             layer["y"] = max(min_y, min(max_y, layer["y"]))
 
         elif mode in (DragMode.RESIZE_TL, DragMode.RESIZE_TR, DragMode.RESIZE_BL, DragMode.RESIZE_BR):
-            ratio = start_layer["w"] / start_layer["h"] if start_layer["h"] > 0 else 1.0
+            ratio = (start_layer["w"] / start_layer["h"]
+                     if start_layer["h"] > 0 and start_layer["w"] > 0 else 1.0)
             
             if mode in (DragMode.RESIZE_TL, DragMode.RESIZE_BL):
                 layer["x"] = int(start_layer["x"] + cdx)

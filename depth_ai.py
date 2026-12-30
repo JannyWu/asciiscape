@@ -13,7 +13,9 @@ cardboard-cutout quantization for parallax now happens in the shaders
 """
 import hashlib
 import os
+import stat
 import sys
+import tempfile
 import urllib.request
 
 import numpy as np
@@ -35,6 +37,9 @@ DEPTH_CACHE_VERSION = "dav2-smooth-v2"
 
 def cache_key_for_image(input_path):
     """Stable cache key for an image path (content hash + map format version)."""
+    st = os.stat(input_path)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"not a regular file: {input_path}")
     h = hashlib.sha256()
     h.update(DEPTH_CACHE_VERSION.encode())
     with open(input_path, "rb") as f:
@@ -86,7 +91,8 @@ def _remove_quiet(path):
 def ensure_model(cache_dir=None):
     model_path = (os.path.join(cache_dir, os.path.basename(MODEL_PATH))
                   if cache_dir else MODEL_PATH)
-    os.makedirs(os.path.dirname(model_path) or ".", exist_ok=True)
+    target_dir = os.path.dirname(model_path) or "."
+    os.makedirs(target_dir, exist_ok=True)
     if os.path.exists(model_path):
         ok, reason = verify_model_file(model_path)
         if ok:
@@ -95,16 +101,26 @@ def ensure_model(cache_dir=None):
               file=sys.stderr)
         _remove_quiet(model_path)
     print(f"Downloading Depth Anything V2 Small to {model_path} ...", file=sys.stderr)
-    tmp = model_path + ".part"
-    _remove_quiet(tmp)
+    tmp = None
     try:
-        urllib.request.urlretrieve(MODEL_URL, tmp)
+        with tempfile.NamedTemporaryFile(
+            dir=target_dir, prefix=".depth-model-", suffix=".part", delete=False
+        ) as f:
+            tmp = f.name
+            with urllib.request.urlopen(MODEL_URL, timeout=60) as resp:
+                while True:
+                    chunk = resp.read(1 << 20)
+                    if not chunk:
+                        break
+                    f.write(chunk)
         ok, reason = verify_model_file(tmp)
         if not ok:
             raise RuntimeError(f"downloaded depth model failed validation ({reason})")
         os.replace(tmp, model_path)
+        tmp = None
     except Exception as e:
-        _remove_quiet(tmp)
+        if tmp is not None:
+            _remove_quiet(tmp)
         if isinstance(e, RuntimeError) and "failed validation" in str(e):
             raise
         raise RuntimeError(f"depth model download failed: {e}") from e
@@ -122,9 +138,10 @@ def generate(input_path, cache_dir=None):
     # auto-depth (depth_image stays empty and effects degrade to no-op).
     import onnxruntime as ort
 
-    model_path = ensure_model()
+    model_path = ensure_model(cache_dir)
 
-    img = Image.open(input_path).convert("RGB")
+    with Image.open(input_path) as raw_img:
+        img = raw_img.convert("RGB")
     orig_size = img.size
 
     # Depth Anything V2 requires input dimensions to be multiples of 14.
@@ -157,7 +174,18 @@ def generate(input_path, cache_dir=None):
     # applied in the shader for parallax only; inflation uses this smooth map).
     depth_u8 = np.clip(np.floor(depth * 255.0 + 0.5), 0, 255).astype(np.uint8)
     depth_img = Image.fromarray(depth_u8, mode="L").resize(orig_size, Image.BILINEAR)
-    depth_img.save(out_path, "PNG")
+    tmp_out = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=cache_dir, prefix=".depth-", suffix=".png", delete=False
+        ) as f:
+            tmp_out = f.name
+        depth_img.save(tmp_out, "PNG")
+        os.replace(tmp_out, out_path)
+        tmp_out = None
+    finally:
+        if tmp_out is not None:
+            _remove_quiet(tmp_out)
     return out_path
 
 

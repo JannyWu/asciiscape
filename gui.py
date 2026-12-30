@@ -15,6 +15,7 @@ import cairo
 import subprocess
 import sys
 import json
+import shlex
 import tempfile
 import copy
 import math
@@ -29,7 +30,7 @@ from workspace_model import (
     CONFIG_VERSION, LAYER_DEFAULTS, PRESENTATION_DEFAULTS, ENGINE_DEFAULTS,
     snap_slider_value, slider_at_default,
     parse_print_layout, detect_audio_service_units, copy_to_clipboard,
-    service_unit_text,
+    service_unit_text, format_systemd_exec_start, tray_service_unit_text,
     gtk_version_supported,
     BLEND_LABELS, parse_proc_start_epoch, service_binary_is_stale,
     set_layer_image,
@@ -56,19 +57,26 @@ PRESET_DIR   = _resource(os.path.join(SCRIPT_DIR, "wallpapers", "presets"),
 USER_PRESET_DIR = os.path.expanduser("~/.config/asciiscape/presets")
 DOCTOR_PATH  = _resource(os.path.join(SCRIPT_DIR, "doctor.py"),
                          os.path.join(INSTALL_DIR, "doctor.py"))
+TRAY_PATH    = _resource(os.path.join(SCRIPT_DIR, "tray.py"),
+                         os.path.join(INSTALL_DIR, "tray.py"))
 CSS_PATH     = _resource(os.path.join(SCRIPT_DIR, "style.css"),
                          os.path.join(INSTALL_DIR, "style.css"))
 
 
-SYSTEMD_DIR  = os.path.expanduser("~/.config/systemd/user")
-SERVICE_FILE = os.path.join(SYSTEMD_DIR, "asciiscape.service")
+SYSTEMD_DIR       = os.path.expanduser("~/.config/systemd/user")
+SERVICE_FILE      = os.path.join(SYSTEMD_DIR, "asciiscape.service")
+TRAY_SERVICE_FILE = os.path.join(SYSTEMD_DIR, "asciiscape-tray.service")
+
+
+def desired_tray_service_unit():
+    return tray_service_unit_text(sys.executable, TRAY_PATH)
 
 
 def desired_service_unit():
     after_units = ["graphical-session.target"] + [
         u for u in detect_audio_service_units() if u != "graphical-session.target"]
-    return service_unit_text(
-        f"{ENGINE_PATH} --spec {SPEC_PATH} --lib {LIB_PATH}", after_units)
+    exec_start = format_systemd_exec_start([ENGINE_PATH, "--spec", SPEC_PATH, "--lib", LIB_PATH])
+    return service_unit_text(exec_start, after_units)
 
 def load_stylesheet():
     display = Gdk.Display.get_default()
@@ -565,6 +573,7 @@ class AsciiscapeApp(Gtk.Application):
         self.auto_depth_controller = None
         self._depth_queue = None
         self._depth_worker_thread = None
+        self._gen_depth_btn = None
 
         self.monitor_names = []
         self.monitor_geometry = {}
@@ -616,15 +625,28 @@ class AsciiscapeApp(Gtk.Application):
             print(f"Config ignored unknown keys: {report['unknown_keys']}", file=sys.stderr)
         ensure_layer_ids(self.config.get("layers", []))
         if "monitor_layout" in self.config:
-            for name, layout in self.config["monitor_layout"].items():
-                if name in self.monitor_geometry:
-                    self.monitor_geometry[name]["x"] = layout["x"]
-                    self.monitor_geometry[name]["y"] = layout["y"]
+            self._apply_monitor_layout(self.config["monitor_layout"])
         if "monitor_layout" in raw and "monitor_layout" not in self.config:
-            for name, layout in raw["monitor_layout"].items():
-                if name in self.monitor_geometry:
-                    self.monitor_geometry[name]["x"] = layout["x"]
-                    self.monitor_geometry[name]["y"] = layout["y"]
+            self._apply_monitor_layout(raw["monitor_layout"])
+
+    def _apply_monitor_layout(self, layout_map):
+        if not isinstance(layout_map, dict):
+            return False
+        changed = False
+        for name, layout in layout_map.items():
+            if name not in self.monitor_geometry or not isinstance(layout, dict):
+                continue
+            try:
+                lx = float(layout["x"])
+                ly = float(layout["y"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not (math.isfinite(lx) and math.isfinite(ly)):
+                continue
+            self.monitor_geometry[name]["x"] = lx
+            self.monitor_geometry[name]["y"] = ly
+            changed = True
+        return changed
 
     def save_config(self):
         ensure_layer_ids(self.config.get("layers", []))
@@ -636,11 +658,23 @@ class AsciiscapeApp(Gtk.Application):
             print(f"save_config failed: {e}", file=sys.stderr)
 
     def _atomic_json(self, path, obj, indent=None):
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(obj, f, indent=indent)
-        os.replace(tmp, path)
+        parent = os.path.dirname(path) or "."
+        os.makedirs(parent, exist_ok=True)
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=parent, prefix=".tmp-", suffix=".json", delete=False
+            ) as f:
+                tmp = f.name
+                json.dump(obj, f, indent=indent, allow_nan=False)
+            os.replace(tmp, path)
+            tmp = None
+        finally:
+            if tmp is not None:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
 
     def _get_spec_dict(self):
         ensure_layer_ids(self.config.get("layers", []))
@@ -1523,6 +1557,7 @@ class AsciiscapeApp(Gtk.Application):
         if layer is None:
             return
         self._get_auto_depth_controller().cancel(lid)
+        self._restore_gen_depth_btn()
         set_layer_image(layer, "")
         layer["depth_image"] = ""
         lbl = self._editor_labels.get("image")
@@ -1539,6 +1574,7 @@ class AsciiscapeApp(Gtk.Application):
 
     def _clear_layer_depth(self, lid):
         self._get_auto_depth_controller().cancel(lid)
+        self._restore_gen_depth_btn()
         if not self._update_layer_by_id(lid, {"depth_image": ""}):
             return
         lbl = self._editor_labels.get("depth")
@@ -1820,16 +1856,14 @@ class AsciiscapeApp(Gtk.Application):
         self.config = cfg
         self.migration_report = report
         ensure_layer_ids(self.config.get("layers", []))
-        if "monitor_layout" in loaded:
-            for name, layout in loaded["monitor_layout"].items():
-                if name in self.monitor_geometry:
-                    self.monitor_geometry[name]["x"] = layout["x"]
-                    self.monitor_geometry[name]["y"] = layout["y"]
-            self.canvas.logic.update_bounds()
+        if isinstance(loaded, dict) and "monitor_layout" in loaded:
+            if self._apply_monitor_layout(loaded["monitor_layout"]):
+                if hasattr(self, "canvas") and self.canvas is not None:
+                    self.canvas.logic.update_bounds()
         self.selected_node = "layer"
         self.selected_layer_idx = 0
         self.selected_module_idx = -1
-        if hasattr(self, "canvas"):
+        if hasattr(self, "canvas") and self.canvas is not None:
             self.canvas.selected_layer = 0
             self.canvas.queue_draw()
         self._rebuild_layer_list()
@@ -1887,6 +1921,42 @@ class AsciiscapeApp(Gtk.Application):
         except GLib.Error:
             pass
 
+    def _ensure_tray_service(self):
+        """Install & enable/start the persistent tray service (non-fatal if systemd is unavailable)."""
+        if not os.path.exists(TRAY_PATH):
+            return
+        try:
+            os.makedirs(SYSTEMD_DIR, exist_ok=True)
+            desired = desired_tray_service_unit()
+            current = None
+            if os.path.exists(TRAY_SERVICE_FILE):
+                try:
+                    with open(TRAY_SERVICE_FILE, "r") as f:
+                        current = f.read()
+                except OSError:
+                    current = None
+            if current != desired:
+                with open(TRAY_SERVICE_FILE, "w") as f:
+                    f.write(desired)
+                subprocess.run(["systemctl", "--user", "daemon-reload"],
+                               stderr=subprocess.DEVNULL, timeout=10)
+            subprocess.run(["systemctl", "--user", "enable", "--now", "asciiscape-tray.service"],
+                           check=True, stderr=subprocess.DEVNULL, timeout=10)
+            return
+        except Exception:
+            pass
+        # Fallback if systemd user session is unavailable: launch tray.py directly.
+        try:
+            subprocess.Popen(
+                [sys.executable, TRAY_PATH],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except OSError:
+            pass
+
     def _toggle_autostart(self, active):
         os.makedirs(SYSTEMD_DIR, exist_ok=True)
         success = False
@@ -1895,8 +1965,10 @@ class AsciiscapeApp(Gtk.Application):
             try:
                 with open(SERVICE_FILE, "w") as f:
                     f.write(service_content)
-                subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-                subprocess.run(["systemctl", "--user", "enable", "--now", "asciiscape.service"], check=True)
+                subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, timeout=10)
+                subprocess.run(["systemctl", "--user", "enable", "--now", "asciiscape.service"],
+                               check=True, timeout=10)
+                self._ensure_tray_service()
                 if self.process is not None:
                     self.stop_engine()
                 if hasattr(self, "status_label"):
@@ -1907,7 +1979,8 @@ class AsciiscapeApp(Gtk.Application):
                     self.status_label.set_text(f"Start service failed: {e}")
         else:
             try:
-                subprocess.run(["systemctl", "--user", "disable", "--now", "asciiscape.service"], stderr=subprocess.DEVNULL)
+                subprocess.run(["systemctl", "--user", "disable", "--now", "asciiscape.service"],
+                               stderr=subprocess.DEVNULL, timeout=10)
             except Exception:
                 pass
             if os.path.exists(SERVICE_FILE):
@@ -1915,7 +1988,11 @@ class AsciiscapeApp(Gtk.Application):
                     os.remove(SERVICE_FILE)
                 except OSError:
                     pass
-            subprocess.run(["systemctl", "--user", "daemon-reload"], stderr=subprocess.DEVNULL)
+            try:
+                subprocess.run(["systemctl", "--user", "daemon-reload"],
+                               stderr=subprocess.DEVNULL, timeout=10)
+            except Exception:
+                pass
             success = True
         if success and hasattr(self, "start_btn"):
             if active:
@@ -1933,16 +2010,23 @@ class AsciiscapeApp(Gtk.Application):
                 for line in f:
                     line = line.strip()
                     if line.startswith("ExecStart="):
-                        return line.split("=", 1)[1].split()[0]
+                        rhs = line.split("=", 1)[1].strip()
+                        try:
+                            parts = shlex.split(rhs)
+                        except ValueError:
+                            parts = rhs.split()
+                        if parts:
+                            return parts[0].replace("%%", "%")
         except OSError:
             pass
         return ENGINE_PATH
 
     def _read_btime(self):
         try:
-            for line in open("/proc/stat"):
-                if line.startswith("btime "):
-                    return float(line.split()[1])
+            with open("/proc/stat", "r") as f:
+                for line in f:
+                    if line.startswith("btime "):
+                        return float(line.split()[1])
         except OSError:
             pass
         return None
@@ -1962,12 +2046,13 @@ class AsciiscapeApp(Gtk.Application):
         try:
             with open(SERVICE_FILE, "w") as f:
                 f.write(desired)
-            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True, timeout=10)
             active = subprocess.run(
                 ["systemctl", "--user", "is-active", "asciiscape.service"],
-                capture_output=True, text=True).stdout.strip()
+                capture_output=True, text=True, timeout=5).stdout.strip()
             if active == "active":
-                subprocess.run(["systemctl", "--user", "restart", "asciiscape.service"], check=True)
+                subprocess.run(["systemctl", "--user", "restart", "asciiscape.service"],
+                               check=True, timeout=10)
         except Exception:
             return False
         return True
@@ -1979,12 +2064,12 @@ class AsciiscapeApp(Gtk.Application):
         try:
             active = subprocess.check_output(
                 ["systemctl", "--user", "is-active", "asciiscape.service"],
-                stderr=subprocess.DEVNULL).decode().strip()
+                stderr=subprocess.DEVNULL, timeout=5).decode().strip()
             if active != "active":
                 return refreshed
             pid_s = subprocess.check_output(
                 ["systemctl", "--user", "show", "-p", "MainPID", "--value", "asciiscape.service"],
-                stderr=subprocess.DEVNULL).decode().strip()
+                stderr=subprocess.DEVNULL, timeout=5).decode().strip()
             if not pid_s or pid_s == "0":
                 return refreshed
             with open(f"/proc/{pid_s}/stat") as f:
@@ -1993,7 +2078,8 @@ class AsciiscapeApp(Gtk.Application):
             bin_path = self._service_exec_path()
             mtime = os.path.getmtime(bin_path) if os.path.exists(bin_path) else None
             if service_binary_is_stale(active, mtime, epoch):
-                subprocess.run(["systemctl", "--user", "restart", "asciiscape.service"], check=True)
+                subprocess.run(["systemctl", "--user", "restart", "asciiscape.service"],
+                               check=True, timeout=10)
                 if hasattr(self, "status_label"):
                     self.status_label.set_text("Engine updated — restarted background service.")
                 return True
@@ -2004,7 +2090,9 @@ class AsciiscapeApp(Gtk.Application):
     def on_start(self, btn):
         if self.config.get("autostart_enabled"):
             try:
-                subprocess.run(["systemctl", "--user", "restart", "asciiscape.service"], check=True)
+                subprocess.run(["systemctl", "--user", "restart", "asciiscape.service"],
+                               check=True, timeout=10)
+                self._ensure_tray_service()
                 self.status_label.set_text("Engine restarted via systemd.")
             except Exception as e:
                 self.status_label.set_text(f"Restart failed: {e}")
@@ -2024,8 +2112,19 @@ class AsciiscapeApp(Gtk.Application):
             self.process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=self.stderr_file,
                                             stdin=subprocess.PIPE, text=True, bufsize=1)
         except OSError as e:
+            if self.stderr_file is not None:
+                try:
+                    self.stderr_file.close()
+                except Exception:
+                    pass
+                try:
+                    os.unlink(self.stderr_file.name)
+                except OSError:
+                    pass
+                self.stderr_file = None
             self.status_label.set_text(f"Launch failed: {e}"); self.process = None; return
         self.status_label.set_text("Running while this window is open — enable Start service to keep the wallpaper after closing.")
+        self._ensure_tray_service()
         self.start_btn.set_sensitive(False); self.stop_btn.set_sensitive(True)
         GLib.timeout_add(500, self._check_process)
 
@@ -2113,6 +2212,13 @@ class AsciiscapeApp(Gtk.Application):
             self.stderr_file = None
 
     def _on_window_close(self, win):
+        if self._shader_timer_id:
+            GLib.source_remove(self._shader_timer_id)
+            self._shader_timer_id = 0
+            self._flush_shader()
+        if self.auto_depth_controller is not None:
+            self.auto_depth_controller.cancel_all()
+        self._restore_gen_depth_btn()
         self.stop_engine()
         if self._preview_visibility_timer_id:
             GLib.source_remove(self._preview_visibility_timer_id)
@@ -2165,13 +2271,25 @@ class AsciiscapeApp(Gtk.Application):
         layer = self._layer_by_id(lid)
         return layer.get("image", "") if layer is not None else None
 
+    def _restore_gen_depth_btn(self):
+        btn = getattr(self, "_gen_depth_btn", None)
+        self._gen_depth_btn = None
+        if btn is not None:
+            try:
+                btn.set_sensitive(True)
+            except Exception:
+                pass
+
     def _auto_depth_status(self, text, error=False):
+        if error:
+            self._restore_gen_depth_btn()
         try:
             self.status_label.set_text(text)
         except Exception:
             pass
 
     def _apply_auto_depth(self, lid, path):
+        self._restore_gen_depth_btn()
         if not self._update_layer_by_id(lid, {"depth_image": path}):
             return False
         idx = self._layer_index_by_id(lid)
@@ -2233,6 +2351,7 @@ class AsciiscapeApp(Gtk.Application):
                 return
             layer = self.config["layers"][idx]
             self._get_auto_depth_controller().cancel(layer_id)
+            self._restore_gen_depth_btn()
             if set_layer_image(layer, path):
                 dlbl = self._editor_labels.get("depth")
                 if dlbl is not None:
@@ -2320,53 +2439,14 @@ class AsciiscapeApp(Gtk.Application):
         if not image_path:
             self.status_label.set_text("Select an image for this layer first.")
             return
+        self._restore_gen_depth_btn()
         btn.set_sensitive(False)
+        self._gen_depth_btn = btn
         self.status_label.set_text("Generating depth map...")
-
-        def worker():
-            try:
-                script = os.path.join(SCRIPT_DIR, "depth_ai.py")
-                result = subprocess.run([sys.executable, script, image_path],
-                                        capture_output=True, text=True, check=True)
-                lines = [ln for ln in result.stdout.strip().splitlines() if ln.strip()]
-                if not lines:
-                    raise RuntimeError("depth_ai.py produced no output")
-                GLib.idle_add(done, lines[-1])
-            except subprocess.CalledProcessError as e:
-                err = (e.stderr or "").strip().splitlines()
-                GLib.idle_add(fail, err[-1] if err else f"exit {e.returncode}")
-            except Exception as e:
-                GLib.idle_add(fail, str(e))
-
-        def done(depth_path):
-            cur = self._layer_by_id(layer_id)
-            if cur is None or cur.get("image", "") != image_path:
-                return
-            btn.set_sensitive(True)
-            if self._update_layer_by_id(layer_id, {"depth_image": depth_path}):
-                lbl = self._editor_labels.get("depth")
-                if lbl is not None:
-                    lbl.set_text(os.path.basename(depth_path))
-                    lbl.set_tooltip_text(depth_path)
-            try:
-                btn.set_sensitive(True)
-            except Exception:
-                pass
-            self.update_shader()
-            self.canvas.queue_draw()
-            self.status_label.set_text("Depth map generated.")
-            return False
-
-        def fail(msg):
-            try:
-                btn.set_sensitive(True)
-            except Exception:
-                pass
-            actionable = onnx_missing_message(msg)
-            self.status_label.set_text(actionable or f"AI failed: {msg}")
-            return False
-
-        threading.Thread(target=worker, daemon=True).start()
+        res = self._get_auto_depth_controller().request(
+            layer_id, image_path, auto_enabled=True, manual=True)
+        if res != "manual-scheduled":
+            self._restore_gen_depth_btn()
 
     # ---- canvas chrome ------------------------------------------------------------------
 
@@ -2393,20 +2473,42 @@ class AsciiscapeApp(Gtk.Application):
         max_h = max(16, int((g_max_y - g_min_y) * 8))
         out_path = os.path.expanduser("~/Pictures/asciiscape_canvas_template.png")
         try:
+            os.makedirs(os.path.dirname(out_path), exist_ok=True)
             if self._shader_timer_id:
                 GLib.source_remove(self._shader_timer_id); self._shader_timer_id = 0
             self._flush_shader()
-            cmd = [
-                ENGINE_PATH, "--snapshot", out_path, "--spec", SPEC_PATH,
-                "--lib", LIB_PATH, "--size", f"{max_w}x{max_h}",
-                "--global-min", f"{int(g_min_x)},{int(g_min_y)}",
-                "--global-max", f"{int(g_max_x)},{int(g_max_y)}",
-                "--seconds", "0.1", "--export-base",
-            ]
-            subprocess.run(cmd, check=True)
-            self.status_label.set_text(f"Saved canvas template to {out_path}")
         except Exception as e:
             self.status_label.set_text(f"Failed to export: {e}")
+            return
+        cmd = [
+            ENGINE_PATH, "--snapshot", out_path, "--spec", SPEC_PATH,
+            "--lib", LIB_PATH, "--size", f"{max_w}x{max_h}",
+            "--global-min", f"{int(g_min_x)},{int(g_min_y)}",
+            "--global-max", f"{int(g_max_x)},{int(g_max_y)}",
+            "--seconds", "0.1", "--export-base",
+        ]
+        btn.set_sensitive(False)
+        self.status_label.set_text("Exporting canvas template...")
+
+        def finish(err):
+            try:
+                btn.set_sensitive(True)
+            except Exception:
+                pass
+            if err:
+                self.status_label.set_text(f"Failed to export: {err}")
+            else:
+                self.status_label.set_text(f"Saved canvas template to {out_path}")
+            return False
+
+        def worker():
+            try:
+                subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60)
+                GLib.idle_add(finish, None)
+            except Exception as e:
+                GLib.idle_add(finish, str(e))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     # ---- preview ------------------------------------------------------------------------
 
@@ -2473,29 +2575,42 @@ class AsciiscapeApp(Gtk.Application):
         if hasattr(self, "diag_status"):
             self.diag_status.set_text("Collecting diagnostics…")
         btn.set_sensitive(False)
-        GLib.idle_add(self._copy_diagnostics_work, btn)
 
-    def _copy_diagnostics_work(self, btn):
-        try:
-            r = subprocess.run([sys.executable, DOCTOR_PATH], capture_output=True, text=True, timeout=30)
-            text = r.stdout or ""
-            if not text.strip() and r.returncode != 0:
-                raise RuntimeError((r.stderr.strip() or f"doctor exited {r.returncode}")[:200])
-            if r.stderr.strip():
-                text += ("\n" if text else "") + r.stderr
-            if not text.strip():
-                text = f"Doctor produced no output (rc {r.returncode})"
-            ok, detail = copy_to_clipboard(text, gdk_set=_gdk_set_clipboard)
-            if not ok:
-                raise RuntimeError(detail)
-            if hasattr(self, "diag_status"):
-                self.diag_status.set_text("Diagnostics copied to clipboard")
-        except Exception as e:
-            if hasattr(self, "diag_status"):
-                self.diag_status.set_text(f"Copy diagnostics failed: {e}")
-        finally:
-            btn.set_sensitive(True)
-        return False
+        def finish(text, err):
+            try:
+                if err is not None:
+                    raise RuntimeError(err)
+                ok, detail = copy_to_clipboard(text, gdk_set=_gdk_set_clipboard)
+                if not ok:
+                    raise RuntimeError(detail)
+                if hasattr(self, "diag_status"):
+                    self.diag_status.set_text("Diagnostics copied to clipboard")
+            except Exception as e:
+                if hasattr(self, "diag_status"):
+                    self.diag_status.set_text(f"Copy diagnostics failed: {e}")
+            finally:
+                try:
+                    btn.set_sensitive(True)
+                except Exception:
+                    pass
+            return False
+
+        def worker():
+            try:
+                r = subprocess.run([sys.executable, DOCTOR_PATH],
+                                   capture_output=True, text=True, timeout=30)
+                text = r.stdout or ""
+                if not text.strip() and r.returncode != 0:
+                    raise RuntimeError((r.stderr.strip() or f"doctor exited {r.returncode}")[:200])
+                if r.stderr.strip():
+                    text += ("\n" if text else "") + r.stderr
+                if not text.strip():
+                    text = f"Doctor produced no output (rc {r.returncode})"
+                GLib.idle_add(finish, text, None)
+            except Exception as e:
+                GLib.idle_add(finish, None, str(e))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _build_engine_tab(self):
         eng_scroll = Gtk.ScrolledWindow()

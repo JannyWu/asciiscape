@@ -66,11 +66,17 @@ class PreviewManager:
         off = 0
         try:
             while off < len(data):
-                n = self.sock.send(data[off:])
+                try:
+                    n = self.sock.send(data[off:])
+                except InterruptedError:
+                    continue
                 if n <= 0:
+                    self._disconnect()
                     return False
                 off += n
-        except (BlockingIOError, InterruptedError):
+        except BlockingIOError:
+            if off > 0:
+                self._disconnect()
             return False
         except OSError:
             self._disconnect()
@@ -126,6 +132,11 @@ class PreviewManager:
             s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             s.setblocking(False)
             s.connect("\0" + self.socket_name)
+            if hasattr(socket, "SO_PEERCRED"):
+                cred = s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("iII"))
+                _pid, peer_uid, _gid = struct.unpack("iII", cred)
+                if peer_uid != os.getuid():
+                    raise PermissionError(f"preview socket peer uid {peer_uid} != {os.getuid()}")
         except OSError:
             if s is not None:
                 try:
@@ -260,6 +271,6 @@ class PreviewManager:
             self._disconnect()
             return False
         if condition & (GLib.IOCondition.HUP | GLib.IOCondition.ERR) and self.connected:
-            # Process pending data first; the next read sees EOF if the daemon closed.
-            pass
+            self._disconnect()
+            return False
         return self.connected

@@ -39,6 +39,7 @@ static const struct preset matrix = {
 struct flow { int cols, rows; float *vx, *vy, *vx0, *vy0, *d, *d0, *p, *div, t, mx, my, pmx, pmy; float colors[RAMP_LEN][3]; };
 
 static float flow_sample(const struct flow *f, const float *a, float fx, float fy) {
+    if (f->cols < 2 || f->rows < 2) return 0.0f;
     fx = clampf(fx, 0, f->cols - 1.001f); fy = clampf(fy, 0, f->rows - 1.001f);
     int i = (int)fx, j = (int)fy, k = i + j * f->cols;
     float s = fx - i, t = fy - j;
@@ -77,9 +78,10 @@ static void flow_splat(struct flow *f, float cx, float cy, float fx, float fy, f
 
 static void flow_resize(struct scene *s) {
     struct flow *f = s->state;
-    if (f) free(f->vx);
+    if (f) { free(f->vx); f->vx = NULL; }
     else {
         f = s->state = calloc(1, sizeof *f);
+        if (!f) return;
         f->mx = f->my = f->pmx = f->pmy = -1;
         for (int i = 0; i < RAMP_LEN; i++) {   // hsl(165 70% 25..80%) → rgb 0..1
             float l = .25f + .55f * i / RAMP_LEN, a = .7f * fminf(l, 1 - l);
@@ -90,13 +92,15 @@ static void flow_resize(struct scene *s) {
         }
     }
     f->cols = s->cols; f->rows = s->rows;
-    size_t n = (size_t)s->cols * s->rows;
+    size_t n = (size_t)s->cols * (size_t)s->rows;
     f->vx = calloc(n * 8, sizeof(float));   // one block for all eight fields
+    if (!f->vx) return;
     f->vy = f->vx + n; f->vx0 = f->vy + n; f->vy0 = f->vx0 + n; f->d = f->vy0 + n; f->d0 = f->d + n; f->p = f->d0 + n; f->div = f->p + n;
 }
 
 static void flow_update(struct scene *s, float dt) {
     struct flow *f = s->state;
+    if (!f || !f->vx) return;
     int n = f->cols * f->rows;
     f->t += 0.016f;
     float k = s->strength;
@@ -123,6 +127,7 @@ static void flow_move(struct scene *s) {
 }
 static void flow_down(struct scene *s) {
     struct flow *f = s->state;
+    if (!f || !f->vx) return;
     flow_splat(f, s->pointer->x * f->cols, s->pointer->y * f->rows, 0, 0, 1.5f, 8);
 }
 
@@ -191,21 +196,29 @@ static void fluid_upload(struct scene *s, struct fluid *f) {
 static void field_init(struct fluid *f, struct scene *s) {
     // front/back swap each step, so front may point into the allocation.
     free(f->storage); free(f->bytes);
+    f->storage = NULL; f->front = f->back = NULL; f->bytes = NULL;
     f->aspect = clampf((float)s->width / s->height, .25f, 4);
     f->columns = f->aspect >= 1 ? 64 : roundf(64 * f->aspect);
     f->rows = f->aspect >= 1 ? roundf(64 / f->aspect) : 64;
-    f->storage = calloc((size_t)f->columns * f->rows * 3 * 2, sizeof(float));
+    f->storage = calloc((size_t)f->columns * (size_t)f->rows * 3 * 2, sizeof(float));
+    f->bytes = calloc((size_t)f->columns * (size_t)f->rows * 4, 1);
+    if (!f->storage || !f->bytes) {
+        free(f->storage); free(f->bytes);
+        f->storage = NULL; f->bytes = NULL;
+        return;
+    }
     f->front = f->storage; f->back = f->front + f->columns * f->rows * 3;
-    f->bytes = calloc((size_t)f->columns * f->rows * 4, 1);
     fluid_clear(f);
     fluid_upload(s, f);
 }
 static void fluid_resize(struct scene *s) {
     if (!s->state) s->state = calloc(1, sizeof(struct fluid));
+    if (!s->state) return;
     field_init(s->state, s);
 }
 // One step of the field, uploaded as `flow` with `moving` telling the shader whether to read it.
 static void field_update(struct scene *s, struct fluid *f, float dt) {
+    if (!f || !f->storage || !f->bytes) return;
     fluid_step(f, fminf(.05f, dt));
     float moving = fluid_active(f);
     if (moving) fluid_upload(s, f);
@@ -263,10 +276,12 @@ struct yin_yang { struct fluid field; float angle; };   // field first: fluid_mo
 
 static void yin_yang_resize(struct scene *s) {
     if (!s->state) s->state = calloc(1, sizeof(struct yin_yang));
+    if (!s->state) return;
     field_init(s->state, s);
 }
 static void yin_yang_update(struct scene *s, float dt) {
     struct yin_yang *y = s->state;
+    if (!y) return;
     y->angle += dt * .24f;
     float radius = fmaxf(30, fminf(s->width * .31f, s->height * .40f)), center[2] = {s->width * .5f, s->height * .5f};
     scene_uniform(s, "radius", 1, &radius); scene_uniform(s, "center", 2, center); scene_uniform(s, "rot", 1, &y->angle);

@@ -17,37 +17,61 @@ static int utf8(char *out, unsigned c) {
     return 4;
 }
 
-static unsigned hex4(void) {
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static int hex4(unsigned *out) {
     unsigned v = 0;
-    for (int i = 0; i < 4; i++, at++) {
-        char c = *at;
-        v = v * 16 + (c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : 0);
-        if (!c) return v;
+    for (int i = 0; i < 4; i++) {
+        int d = hex_val(*at);
+        if (d < 0) { failed = 1; return 0; }
+        v = (v << 4) | (unsigned)d;
+        at++;
     }
-    return v;
+    *out = v;
+    return 1;
 }
 
 static char *string(void) {
     const char *start = ++at;
     size_t n = 0;
     while (*at && *at != '"') at += *at == '\\' && at[1] ? 2 : 1, n++;
-    if (n > (size_t)1 << 26) { failed = 1; return strdup(""); }
+    if (*at != '"') { failed = 1; return NULL; }
+    if (n > (size_t)1 << 26) { failed = 1; return NULL; }
     char *out = malloc(n * 4 + 1), *o = out;
     if (!out) { failed = 1; return NULL; }
     for (at = start; *at && *at != '"';) {
         if (*at != '\\') { *o++ = *at++; continue; }
         at++;
+        if (!*at) { failed = 1; free(out); return NULL; }
         char c = *at++;
         if (c == 'n') *o++ = '\n'; else if (c == 't') *o++ = '\t'; else if (c == 'r') *o++ = '\r';
         else if (c == 'b') *o++ = '\b'; else if (c == 'f') *o++ = '\f';
         else if (c == 'u') {
-            unsigned u = hex4();
-            if (u >= 0xd800 && u < 0xdc00 && at[0] == '\\' && at[1] == 'u') { at += 2; u = 0x10000 + ((u - 0xd800) << 10) + (hex4() - 0xdc00); }
+            unsigned u = 0;
+            if (!hex4(&u)) { free(out); return NULL; }
+            if (u >= 0xd800 && u < 0xdc00) {
+                if (at[0] == '\\' && at[1] == 'u') {
+                    at += 2;
+                    unsigned low = 0;
+                    if (!hex4(&low) || low < 0xdc00 || low > 0xdfff) { failed = 1; free(out); return NULL; }
+                    u = 0x10000 + ((u - 0xd800) << 10) + (low - 0xdc00);
+                } else {
+                    failed = 1; free(out); return NULL;
+                }
+            } else if (u >= 0xdc00 && u <= 0xdfff) {
+                failed = 1; free(out); return NULL;
+            }
             o += utf8(o, u);
-        } else if (c) *o++ = c;
+        } else *o++ = c;
     }
     *o = 0;
     if (*at == '"') at++;
+    else { failed = 1; free(out); return NULL; }
     return out;
 }
 
@@ -73,7 +97,7 @@ static struct json *list(char close, int object, int depth) {
         if (!ni) { free(key); json_free(v); failed = 1; break; }
         j->items = ni;
         char **nk = realloc(j->keys, sizeof *j->keys * (j->count + 1));
-        if (!nk) { free(key); failed = 1; break; }
+        if (!nk) { free(key); json_free(v); failed = 1; break; }
         j->keys = nk;
         j->items[j->count] = v; j->keys[j->count++] = key;
         space();

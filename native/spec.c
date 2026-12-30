@@ -147,7 +147,11 @@ static void spec_update(struct scene *scene, float dt) {
 
     if (!s->frames) {   // bind something, or a `media` sampler would read the frame being drawn
         static const uint8_t black[3];
-        if (!scene->state) { scene->state = calloc(1, sizeof(long)); scene_texture(scene, "media", 1, 1, 3, black); }
+        if (!scene->state) {
+            scene->state = calloc(1, sizeof(long));
+            if (!scene->state) return;
+            scene_texture(scene, "media", 1, 1, 3, black);
+        }
         return;
     }
     float size[2] = {s->fw, s->fh};
@@ -155,6 +159,7 @@ static void spec_update(struct scene *scene, float dt) {
     long frame = s->fcount > 1 ? (long)floor(scene->time * s->fps * uniform(s, "speed", 1)) % s->fcount : 0;
     if (frame < 0) frame += s->fcount;
     long *shown = scene->state ? scene->state : (scene->state = calloc(1, sizeof(long)));
+    if (!shown) return;
     if (*shown == frame + 1) return;   // this monitor already has it (0 = nothing yet)
     *shown = frame + 1;
     scene_texture(scene, "media", s->fw, s->fh, 3, s->frames + (size_t)frame * s->fw * s->fh * 3);
@@ -169,11 +174,13 @@ const struct preset *spec_load(const char *path, const char *lib, char *shader_f
         json_free(j);
         return NULL;
     }
-    char *copy = strdup(path), *dir = dirname(copy), file[4096];
+    char *copy = strdup(path);
+    if (!copy) { json_free(j); return NULL; }
+    char *dir = dirname(copy), file[4096];
     int is_stack = json_get(j, "stack") != NULL;
     char *glsl = NULL;
     const char *media = NULL;
-    shader_file[0] = 0;
+    if (shader_file && shader_file_size) shader_file[0] = 0;
     if (!is_stack) {
         media = json_string(j, "media", NULL);
         const char *shader = json_string(j, "shader", media ? "media" : NULL);
@@ -188,29 +195,33 @@ const struct preset *spec_load(const char *path, const char *lib, char *shader_f
                 glsl = read_file(file);
             }
             if (!glsl) fprintf(stderr, "asciiscape-engine: can't read shader %s\n", file);
+            else if (shader_file && shader_file_size) snprintf(shader_file, shader_file_size, "%s", file);
         }
         if (!glsl) { json_free(j); free(copy); return NULL; }
     }
 
     struct spec *s = calloc(1, sizeof *s);
+    if (!s) { free(glsl); json_free(j); free(copy); return NULL; }
     if (glsl) {
         const char *defaults = strstr(glsl, "// defaults:");
         if (defaults == glsl) {
             char *line = strndup(glsl + 12, strcspn(glsl + 12, "\n"));
-            struct json *d = json_parse(line);
-            set_uniforms(s, d);
-            json_free(d); free(line);
+            if (line) {
+                struct json *d = json_parse(line);
+                set_uniforms(s, d);
+                json_free(d); free(line);
+            }
         }
     }
     set_uniforms(s, json_get(j, "uniforms"));
     const char *background = json_string(j, "background", "#000000");
     const char *depth_path_json = json_string(j, "depth", NULL);
-    if (depth_path_json) snprintf(s->preset.depth, sizeof(s->preset.depth), "%s", depth_path_json);
+    const char *font_json = json_string(j, "font", NULL);
     float rgb[3];
     s->preset = (struct preset){
         .name = "spec", .glsl = glsl, .update = is_stack ? NULL : spec_update,
         .charset = strdup(json_string(j, "charset", " .:-=+*#%@")),
-        .font = json_string(j, "font", NULL) ? strdup(json_string(j, "font", NULL)) : NULL,
+        .font = font_json ? strdup(font_json) : NULL,
         .background = strdup(hex_color(background, rgb) ? background : "#000000"),
         .cell = fmax(2, json_number(j, "cell", 8)), .aspect = fmax(.1, json_number(j, "aspect", .55)),
         .max_cells = fmax(100, json_number(j, "maxCells", 40000)),
@@ -218,6 +229,14 @@ const struct preset *spec_load(const char *path, const char *lib, char *shader_f
         .fill = fmin(1, fmax(0, json_number(j, "fill", 0))),
         .weight = fmin(900, fmax(0, json_number(j, "weight", 0))),
     };
+    if (!s->preset.charset || !s->preset.background || (font_json && !s->preset.font)) {
+        s->preset.owns_strings = 1;
+        spec_free(&s->preset);
+        json_free(j);
+        free(copy);
+        return NULL;
+    }
+    if (depth_path_json) snprintf(s->preset.depth, sizeof(s->preset.depth), "%s", depth_path_json);
     s->preset.shape = named(j, "shape", SHAPES);
     const char *scene = is_stack ? NULL : json_string(j, "scene", NULL);
     for (int i = 0; scene && presets[i]; i++) if (!strcmp(scene, presets[i]->name)) {
@@ -334,7 +353,18 @@ const struct preset *spec_load(const char *path, const char *lib, char *shader_f
         const struct json *v = fx && fx->type == JSON_OBJECT ? json_get(fx, FX[i]) : NULL;
         s->preset.fx[i] = v && (v->type == JSON_NUMBER || v->type == JSON_BOOL) ? v->number : 0;
     }
-    if (!*s->preset.charset) { free((char *)s->preset.charset); s->preset.charset = strdup(" @"); }
+    if (!*s->preset.charset) {
+        char *fallback = strdup(" @");
+        if (!fallback) {
+            s->preset.owns_strings = 1;
+            spec_free(&s->preset);
+            json_free(j);
+            free(copy);
+            return NULL;
+        }
+        free((char *)s->preset.charset);
+        s->preset.charset = fallback;
+    }
     s->preset.owns_strings = 1;
     if (media) {
         if (media[0] == '/') snprintf(file, sizeof file, "%s.frames", media);

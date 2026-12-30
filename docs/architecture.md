@@ -17,6 +17,7 @@ Asciiscape renders a JSON wallpaper spec to ASCII on Wayland layer-shell surface
 | `workspace_model.py` | GTK-free config normalization, manifest access, stack spec emission |
 | `depth_ai.py`, `auto_depth.py` | Depth Anything V2 Small ONNX inference and background queue |
 | `doctor.py` | Diagnostics report used by `asciiscape-doctor` and the editor |
+| `tray.py` | Persistent system tray daemon (`org.kde.StatusNotifierItem` + `com.canonical.dbusmenu` via `Gio.DBus`), installed as `asciiscape-tray.service` when the user service is enabled |
 
 ## Engine loop and outputs
 

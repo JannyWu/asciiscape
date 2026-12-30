@@ -22,6 +22,11 @@
 // withholding presentation feedback for an occluded layer surface cannot stall the loop.
 // Runtime counters are exposed on the abstract socket asciiscape-stats-<uid> and `--info`.
 #define _GNU_SOURCE
+#define STBI_MAX_DIMENSIONS 16384
+#define STBI_NO_PSD
+#define STBI_NO_HDR
+#define STBI_NO_PIC
+#define STBI_NO_PNM
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb_image.h"
 #include <EGL/egl.h>
@@ -657,7 +662,12 @@ static void build_atlas(struct output *o) {
     }
     cairo_surface_flush(surface);
     int stride = cairo_image_surface_get_stride(surface);
-    uint8_t *pixels = malloc((size_t)w * h);
+    uint8_t *pixels = malloc((size_t)w * (size_t)h);
+    if (!pixels) {
+        fprintf(stderr, "asciiscape-engine: out of memory allocating character atlas\n");
+        pango_font_description_free(font); g_object_unref(layout); cairo_destroy(cr); cairo_surface_destroy(surface);
+        exit(1);
+    }
     for (int y = 0; y < h; y++) memcpy(pixels + (size_t)y * w, cairo_image_surface_get_data(surface) + (size_t)y * stride, w);
     glActiveTexture(GL_TEXTURE1);
     if (!o->atlas) o->atlas = texture(GL_LINEAR);
@@ -894,15 +904,23 @@ static void setup(struct output *o) {
         }
     }
 
-    for (int i = 0; i < 4; i++) {
+    for (int i = P->nlayers; i < 4; i++) {
         if (o->layer_depth_tex[i]) { glDeleteTextures(1, &o->layer_depth_tex[i]); o->layer_depth_tex[i] = 0; }
+        o->depth_src[i][0] = 0;
+        o->depth_stamp[i] = 0;
     }
     for (int i = 0; i < P->nlayers; i++) {
-        if (!P->layers[i].depth_image[0]) continue;
+        if (!P->layers[i].depth_image[0]) {
+            if (o->layer_depth_tex[i]) { glDeleteTextures(1, &o->layer_depth_tex[i]); o->layer_depth_tex[i] = 0; }
+            o->depth_src[i][0] = 0;
+            o->depth_stamp[i] = 0;
+            continue;
+        }
         struct stat st;
         long stamp = stat(P->layers[i].depth_image, &st) ? 0 : (long)st.st_mtime ^ (long)st.st_size;
         if (o->layer_depth_tex[i] && !strcmp(o->depth_src[i], P->layers[i].depth_image) && o->depth_stamp[i] == stamp)
             continue;
+        if (o->layer_depth_tex[i]) { glDeleteTextures(1, &o->layer_depth_tex[i]); o->layer_depth_tex[i] = 0; }
         snprintf(o->depth_src[i], sizeof o->depth_src[i], "%s", P->layers[i].depth_image);
         o->depth_stamp[i] = stamp;
 
@@ -941,7 +959,8 @@ static void setup(struct output *o) {
         free(s->data); s->data = NULL;
     } else if (!P->glsl) {
         free(s->data);
-        s->data = calloc((size_t)s->cols * s->rows * 4, 1);
+        s->data = calloc((size_t)s->cols * (size_t)s->rows * 4, 1);
+        if (!s->data) { fprintf(stderr, "asciiscape-engine: out of memory allocating scene buffer\n"); exit(1); }
         glActiveTexture(GL_TEXTURE2);
         if (!o->data) o->data = texture(GL_NEAREST);
         glBindTexture(GL_TEXTURE_2D, o->data);
@@ -1973,12 +1992,24 @@ static void preview_socket_init(void) {
     preview.listen_fd = fd;
 }
 
+static int peer_uid_matches(int fd) {
+    struct ucred cred;
+    socklen_t len = sizeof cred;
+    if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0 || len != sizeof cred)
+        return 0;
+    return cred.uid == getuid();
+}
+
 static void preview_accept(void) {
     for (;;) {
         int fd = accept4(preview.listen_fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (fd < 0) {
             if (errno == EINTR) continue;
             break;
+        }
+        if (!peer_uid_matches(fd)) {
+            close(fd);
+            continue;
         }
         if (preview.client_fd >= 0) close(preview.client_fd);
         preview.client_fd = fd;
@@ -2068,6 +2099,10 @@ static int preview_poll_timeout(void) {
 }
 
 static int take_snapshot(int width, int height, double seconds, float px, float py, double record_fps, double warmup) {
+    if (width < 16 || height < 16 || width > 16384 || height > 16384) {
+        fprintf(stderr, "asciiscape-engine: --size must be between 16x16 and 16384x16384\n");
+        return 1;
+    }
     if (!strcmp(snapshot, "-") && record_fps <= 0) {
         fprintf(stderr, "asciiscape-engine: --snapshot - requires --record FPS\n");
         return 1;
@@ -2084,6 +2119,10 @@ static int take_snapshot(int width, int height, double seconds, float px, float 
         return 1;
     }
     struct output *o = calloc(1, sizeof *o);
+    if (!o) {
+        fprintf(stderr, "asciiscape-engine: out of memory\n");
+        return 1;
+    }
     o->scale = 1; o->width = width; o->height = height; o->configured = 1;
     if (global_min_x != 999999) {
         o->pos_x = global_min_x; o->pos_y = global_min_y;
@@ -2096,7 +2135,17 @@ static int take_snapshot(int width, int height, double seconds, float px, float 
     o->scene.output = o; o->scene.pointer = &o->pointer; o->scene.time = P->time;
     wl_list_insert(&outputs, &o->link);
     setup(o);
-    uint8_t *rgba = malloc((size_t)o->buf_w * o->buf_h * 4), *row = malloc((size_t)o->buf_w * 4);
+    if (o->buf_w <= 0 || o->buf_h <= 0 || (size_t)o->buf_w > SIZE_MAX / 4 / (size_t)o->buf_h) {
+        fprintf(stderr, "asciiscape-engine: invalid snapshot buffer dimensions\n");
+        return 1;
+    }
+    uint8_t *rgba = malloc((size_t)o->buf_w * (size_t)o->buf_h * 4), *row = malloc((size_t)o->buf_w * 4);
+    if (!rgba || !row) {
+        free(row);
+        free(rgba);
+        fprintf(stderr, "asciiscape-engine: out of memory allocating snapshot buffer\n");
+        return 1;
+    }
     if (record_fps > 0) {
         double step = 1 / record_fps, now = 0;
         for (; now < warmup; now += step) draw(o, now);
@@ -2525,6 +2574,10 @@ static void stats_serve(void) {
             if (errno == EINTR) continue;
             break;
         }
+        if (!peer_uid_matches(fd)) {
+            close(fd);
+            continue;
+        }
         char line[768];
         size_t off = 0;
         off = stats_append(line, sizeof line, off,
@@ -2932,7 +2985,9 @@ int main(int argc, char **argv) {
     prctl(PR_SET_PDEATHSIG, SIGTERM);
     const char *config = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
     char dir[4000];
-    snprintf(dir, sizeof dir, config && *config ? "%s/asciiscape" : "%s/.config/asciiscape", config && *config ? config : home);
+    if (config && *config) snprintf(dir, sizeof dir, "%s/asciiscape", config);
+    else if (home && *home) snprintf(dir, sizeof dir, "%s/.config/asciiscape", home);
+    else snprintf(dir, sizeof dir, ".config/asciiscape");
     snprintf(engine_json, sizeof engine_json, "%s/engine.json", dir);
     load_options();
 

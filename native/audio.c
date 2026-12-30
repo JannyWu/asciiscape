@@ -182,6 +182,7 @@ void audio_init(void) {
     snprintf(A.device, sizeof A.device, "@DEFAULT_MONITOR@");
     A.fd = -1;
     A.err_fd = -1;
+    A.sink_fd = -1;
     A.next_respawn = 0;
     A.init = 1;
 }

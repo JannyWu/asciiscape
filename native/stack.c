@@ -1385,7 +1385,7 @@ int stack_draw_cells(struct stack_state *st, const struct stack_frame_inputs *in
 }
 
 int stack_draw_export(const struct stack_frame_inputs *in) {
-    if (!in || !in->preset) return 0;
+    if (!in || !in->preset || !in->spec) return 0;
     struct prog_meta *p = builtin_get(B_EXPORT);
     if (!p) return 0;
     glUseProgram(p->prog);

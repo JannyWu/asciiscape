@@ -9,6 +9,7 @@ import argparse
 import datetime
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -345,6 +346,17 @@ def check_depth():
     return {"name": "Depth model & cache", "status": status, "lines": lines}
 
 
+def _parse_exec_start_exe(exec_line):
+    rhs = exec_line.split("=", 1)[1].strip() if "=" in exec_line else ""
+    if not rhs:
+        return ""
+    try:
+        parts = shlex.split(rhs)
+    except ValueError:
+        parts = rhs.split()
+    return parts[0].replace("%%", "%") if parts else ""
+
+
 def check_service():
     lines = []
     status = "OK"
@@ -366,7 +378,7 @@ def check_service():
         exec_line = next((ln.strip() for ln in unit.splitlines() if ln.startswith("ExecStart=")), "")
         if exec_line:
             lines.append(exec_line[:200])
-            exe = exec_line.split("=", 1)[1].split()[0] if exec_line.split("=", 1)[1].split() else ""
+            exe = _parse_exec_start_exe(exec_line)
             if exe and os.path.realpath(exe) != os.path.realpath(ENGINE_PATH):
                 lines.append(f"WARN: unit engine {exe} != current {ENGINE_PATH}")
                 status = "WARN"
